@@ -2,10 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
     mem::{offset_of, size_of},
-    os::fd::AsRawFd,
-    time::Duration,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    sync::atomic::{AtomicBool, Ordering},
 };
 pub struct Mouse(File);
 fn checked(value: i32) -> Result<()> {
@@ -15,9 +14,11 @@ fn checked(value: i32) -> Result<()> {
     Ok(())
 }
 impl Mouse {
-    pub fn new() -> Result<Self> {
+    pub fn new(stop: &AtomicBool) -> Result<Self> {
+        ensure!(!stop.load(Ordering::Acquire), "Scroll cancelled");
         let file = OpenOptions::new()
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open("/dev/uinput")
             .context("Open /dev/uinput for scrolling")?;
         let fd = file.as_raw_fd();
@@ -42,12 +43,11 @@ impl Mouse {
             checked(libc::ioctl(fd, libc::_IO(b'U' as u32, 1)))?;
         }
         let mouse = Self(file);
-        std::thread::sleep(Duration::from_secs(1));
+        crate::system_keyboard::wait_for_uinput_registration(stop)?;
         Ok(mouse)
     }
     pub fn scroll(&mut self, ticks: i32, horizontal: bool) -> Result<()> {
-        self.0
-            .write_all(&frame(ticks, horizontal)?)
+        crate::system_keyboard::write_frame(&mut self.0, &frame(ticks, horizontal)?)
             .context("Send scroll event")
     }
 }
@@ -73,6 +73,12 @@ fn frame(ticks: i32, horizontal: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_mouse_setup_returns_before_opening_uinput() {
+        let error = Mouse::new(&AtomicBool::new(true)).err().unwrap();
+        assert_eq!(error.to_string(), "Scroll cancelled");
+    }
+
     #[test]
     fn signed_wheel_axes_and_sync_are_encoded() {
         for (ticks, h, code) in [(-3, false, 8u16), (5, true, 6)] {

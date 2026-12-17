@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {defaults,palette,updateTheme,inactiveColor} from '../plugins/bluetooth-compat/theme.mjs';
+const stored={opaque:{keep:true},theme:{icon:'#ABCDEF',background:'#123456',text:'#fedcba',future:{keep:true}}};
+const before=structuredClone(stored);
+assert.deepEqual(palette({}),defaults);assert.equal(inactiveColor({}),'#a4b3bd');
+assert.equal(palette({theme:{icon:'url(bad)',background:42,text:'#fff'}}).icon,defaults.icon);
+const changed=updateTheme(stored,{icon:'#112233'});assert.equal(changed.theme.background,'#123456');assert.deepEqual(changed.opaque,stored.opaque);assert.deepEqual(changed.theme.future,stored.theme.future);
+assert.throws(()=>updateTheme(stored,{icon:'#112233',background:'red'}),/six-digit/);assert.deepEqual(stored,before);
+assert.deepEqual(updateTheme(stored,{},true),{opaque:{keep:true},theme:{future:{keep:true}}});
+assert.equal(inactiveColor({theme:{icon:'#ffffff',background:'#000000'}}),'#616161');
+console.log('PASS: theme defaults, original fields, opaque preservation, atomic validation, reset and inactive tint.');

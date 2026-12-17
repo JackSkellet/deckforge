@@ -152,13 +152,17 @@ pub fn spawn(callback: Callback) -> Result<Tray> {
                 if availability.compare_exchange(UNKNOWN, VERIFY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                     changed.notify_one();
                 }
-                let mut check = tokio::time::interval(Duration::from_millis(250));
                 loop {
+                    let poll = if availability.load(Ordering::Acquire) == ONLINE {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     tokio::select! {
                         biased;
                         _ = &mut stop => break,
                         _ = changed.notified() => {},
-                        _ = check.tick() => {},
+                        _ = tokio::time::sleep(poll) => {},
                     }
                     if handle.is_closed() {
                         callback(Event::Online(false));

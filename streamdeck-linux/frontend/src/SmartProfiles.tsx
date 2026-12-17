@@ -88,6 +88,7 @@ export function SmartProfiles({
     for (const item of candidates)
       recent.set(`${item.kind}:${item.value}`, item);
   }
+  const invalid = Object.values(draft.settings.bindings).some((binding) => !binding.value.trim());
   const duplicates = binding
     ? profiles.filter(
         (p) =>
@@ -107,7 +108,7 @@ export function SmartProfiles({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          onSave();
+          if (!busy && profile && !invalid) onSave();
         }}
       >
         <fieldset disabled={busy} className="smart-profile-fields">
@@ -264,7 +265,7 @@ export function SmartProfiles({
           <button
             type="submit"
             className="primary"
-            disabled={busy || !profile || (!!binding && !binding.value)}
+            disabled={busy || !profile || invalid}
           >
             {busy ? "Saving…" : "Save Smart Profiles"}
           </button>

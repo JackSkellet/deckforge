@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import {promises as fs} from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {discoverLinuxCli, trustedExecutable} from '../plugins/codex-linux/discovery.mjs';
+const root = await fs.mkdtemp(path.join(os.tmpdir(), 'deckforge-codex-cli-'));
+try {
+  const executable = path.join(root, 'codex');
+  const discover = () => discoverLinuxCli({CODEX_STREAM_DECK_LINUX_CLI: executable});
+  await fs.writeFile(executable, '#!/bin/sh\nprintf "codex-cli 0.116.0\\n"\n', {mode: 0o700});
+  assert.equal((await discover()).path, executable);
+  assert.equal((await discoverLinuxCli({CODEX_STREAM_DECK_LINUX_CLI: 'relative'})).path, null);
+  await fs.chmod(executable, 0o722);
+  assert.equal(await trustedExecutable(executable), false);
+  assert.equal((await discover()).path, null);
+  await fs.chmod(executable, 0o700);
+  const link = path.join(root, 'link'); await fs.symlink(executable, link);
+  assert.equal(await trustedExecutable(link), false);
+  await fs.chmod(root, 0o777);
+  assert.equal(await trustedExecutable(executable), false);
+  await fs.chmod(root, 0o700);
+  await fs.writeFile(executable, '#!/bin/sh\nprintf "unrelated tool\\n"\n');
+  assert.equal((await discover()).path, null);
+  await fs.writeFile(executable, '#!/bin/sh\nexec /usr/bin/sleep 30\n');
+  const start = Date.now();
+  assert.equal((await discover()).path, null);
+  assert(Date.now() - start < 4000);
+  await fs.unlink(executable);
+  assert.equal((await discover()).path, null);
+  console.log('PASS: explicit desktop CLI selection, absolute paths, ownership/mode/symlink checks, identity, missing files and bounded verification. No real CLI executed.');
+} finally { await fs.rm(root, {recursive: true, force: true}); }

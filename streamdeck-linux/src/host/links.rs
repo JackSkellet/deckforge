@@ -16,7 +16,7 @@ impl Controller {
     pub fn deliver_deep_link(&self, uri: &str) -> Result<()> {
         let link = DeepLink::parse(uri)?;
         if let Some(variant) = link.install {
-            return self.marketplace_request("install", Some(variant));
+            return self.marketplace_request_kind("install", Some(variant), link.install_kind);
         }
         let mut host = self.shared.lock().unwrap();
         let result = host.receive_deep_link(link);

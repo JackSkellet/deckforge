@@ -130,8 +130,10 @@ impl Host {
         }
         if success {
             for (parent, steps) in pending {
-                if self.visible_slot(&parent).is_some()
-                    && let Err(error) = self.multi.start(&parent, steps, self.multi_clock.elapsed())
+                if self.visible_slot(&parent).is_none() {
+                    self.multi_owned.remove(&parent);
+                } else if let Err(error) =
+                    self.multi.start(&parent, steps, self.multi_clock.elapsed())
                 {
                     self.multi_owned.remove(&parent);
                     self.log(format!("Multi Action start failed: {error}"));
@@ -174,13 +176,17 @@ impl Host {
                 }
                 if let Some(mut slot) = self.slot_any(&parent).cloned() {
                     if slot.uuid == SWITCH {
-                        slot.state = (slot.state + 1) % 2;
+                        let original = slot.clone();
+                        slot.state = (slot.state % 2) ^ 1;
                         slot.title = appearance::title(&slot, &self.actions);
                         slot.background = self.resolve_state_image(&slot, slot.state);
                         slot.title_changed = false;
                         slot.image_changed = false;
                         self.store_slot(slot.clone());
-                        self.persist()?;
+                        if let Err(error) = self.persist() {
+                            self.store_slot(original);
+                            return Err(error);
+                        }
                     }
                     if !self.suppress_multi_feedback {
                         self.show_feedback(&slot, crate::feedback::Kind::Ok)?;
@@ -378,7 +384,7 @@ impl Host {
     }
     pub(super) fn save_multi(&mut self, context: &str, raw: Value) -> Result<()> {
         self.editable()?;
-        let mut slot = self
+        let slot = self
             .visible_slot(context)
             .cloned()
             .context("Multi Action is no longer visible")?;
@@ -390,34 +396,19 @@ impl Host {
         Sequence::parse(&candidate.uuid, &candidate.raw)?;
         // Preserve unsupported imported steps; execution validates availability.
         candidate.hydrate_children(&self.actions)?;
-        self.cancel_triggers_for_child(context);
-        self.cancel_multi(context);
-        // Stable instances remain; removed/replaced children receive lifecycle end.
         let old: HashSet<_> = slot.flatten().iter().map(|s| s.context.clone()).collect();
-        let new: HashSet<_> = candidate
-            .flatten()
-            .iter()
-            .map(|s| s.context.clone())
-            .collect();
+        self.commit_container_change(&candidate, |host| {
+            host.cancel_triggers_for_child(context);
+            host.cancel_multi(context);
+        })?;
+        let slot = candidate;
         for child in slot.children.iter().flatten() {
-            if !new.contains(&child.context) {
-                self.close_inspectors(Some(&child.context));
-                self.emit(child, "willDisappear", json!({}));
-                self.remember_removed(&child.context, &child.uuid);
-            }
-        }
-        slot = candidate;
-        self.store_slot(slot.clone());
-        self.persist()?;
-        for child in slot.children.iter().flatten() {
-            if !old.contains(&child.context) {
-                self.emit(child, "willAppear", json!({}));
-            } else {
+            if old.contains(&child.context) {
                 self.emit(child, "didReceiveSettings", json!({}));
                 self.notify_inspectors(&child.context, self.settings_event(child, None), None);
             }
         }
-        self.render()
+        Ok(())
     }
 }
 fn ensure_multi_allowed(action: &Action) -> Result<()> {
@@ -451,6 +442,37 @@ mod feedback_tests {
             }
         }
     }
+    #[test]
+    fn stale_keyboard_preparation_releases_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(root.path());
+        host.multi_owned.insert("gone".into());
+        host.multi_pending.insert("gone".into(), vec![]);
+        host.multi_keyboard_prepared(true);
+        assert!(!host.multi_running("gone"));
+    }
+
+    #[test]
+    fn switch_completion_wraps_large_state_and_rolls_back_failed_save() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut host, mut parent, _receiver) = setup(root.path(), SWITCH);
+        parent.state = u64::MAX;
+        host.store_slot(parent.clone());
+        let canonical = host.state_path.clone();
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        host.multi_owned.insert(parent.context.clone());
+        let finish = || Event::Finished {
+            parent: parent.context.clone(),
+        };
+        assert!(host.dispatch_multi(finish(), false).is_err());
+        assert_eq!(host.slots[0].state, u64::MAX);
+        host.state_path = canonical;
+        host.multi_owned.insert(parent.context.clone());
+        host.dispatch_multi(finish(), false).unwrap();
+        assert_eq!(host.slots[0].state, 0);
+    }
+
     #[test]
     fn successful_dispatch_shows_parent_check_and_switches_only_after_completion() {
         for uuid in [ROUTINE, SWITCH, RANDOM] {

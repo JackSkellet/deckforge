@@ -90,3 +90,27 @@ General multi-selection placement, OS clipboard action-graph interoperability,
 original-app acceptance and broader hardware checks remain open. File drop/MIME
 and session Undo/Redo now have their own verified subsets in FILE_OPEN.md and
 UNDO_REDO.md. This does not complete UI-04 or PR-06.
+
+
+## Editor clipboard boundary, 16 October 2026
+
+Focused static analysis of the same 7.6 reference executable establishes that
+`ESDActionClipboard` retains an in-process shared `esd::profiles::Stash`. Capture
+copies the source address and action, includes the folder profile for openchild,
+and retains images in temporary storage. The traced copy/paste methods operate
+on that typed object. They do not publish serialized action bytes through the OS
+clipboard. The five resolved `QClipboard::setMimeData` callers instead handle
+text-paste restoration or image/URL copying.
+
+This supports Deckforge's internal action-clipboard architecture. It does not
+establish a portable action MIME format to implement. Durable `.streamDeckAction`
+sharing remains the separate interchange route described above. Indirect callers,
+other versions, full cut sequencing and arbitrary resource lifetime are not proven
+by this bounded investigation; no live vendor clipboard test was performed.
+
+Findings and retained native evidence:
+`target/action-clipboard/native-reference/{findings.md,rea-bundle.json,analysis-snapshot.json}`.
+Key evidence records are `ev_d2da8e9c9373cc17475b0fda013b3af1db7f21f6e4e28962afde5db44391b6c5`
+(clipboard methods), `ev_7f45f1d9847e400ec2f1e185ac982e70caa10b4dbc281e65ace6023ef3411354`
+(stash capture) and `ev_a6891b3f7b56710acc2a71587fcaf34c226eac4811263bf9d116eb90274adf65`
+(OS clipboard setter callers). No user clipboard was read or changed.

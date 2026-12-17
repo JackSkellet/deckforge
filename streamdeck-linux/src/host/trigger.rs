@@ -60,7 +60,7 @@ pub(super) fn picture(
                         .key_images
                         .frame(&child.context, display.hardware_plane)
                         .or(child.background.as_ref()),
-                    &appearance::style(child, display.actions),
+                    &appearance::style(child, display.actions, display.font_preferences),
                 )
             } else {
                 appearance::unavailable_picture(display.renderer, (120, 120))
@@ -173,6 +173,7 @@ impl Host {
         }
         self.render()
     }
+    #[cfg(test)]
     pub(super) fn key_pulse_active(&self, context: &str) -> bool {
         self.triggers
             .held
@@ -511,15 +512,14 @@ impl Host {
                 bail!("{} does not support keys", child.name);
             }
         }
-        self.cancel_trigger(context);
-        for child in old.flatten() {
-            if multiaction::container(&child.uuid) {
-                self.cancel_multi(&child.context);
+        self.commit_container_change(&parent, |host| {
+            host.cancel_trigger(context);
+            for child in old.flatten() {
+                if multiaction::container(&child.uuid) {
+                    host.cancel_multi(&child.context);
+                }
             }
-        }
-        self.sync_visible();
-        self.library.update(&parent);
-        self.refresh_page()?;
+        })?;
         for child in parent.flatten().into_iter().skip(1) {
             if old
                 .find(&child.context)
@@ -663,11 +663,11 @@ mod tests {
             model: host.model,
             renderer: &host.renderer,
             actions: &host.actions,
+            font_preferences: &host.font_preferences,
             plugins: &host.plugins,
             badges: &HashMap::new(),
             now: Duration::ZERO,
             wheels: &host.wheels,
-            wheel_pressed: &HashSet::new(),
             progress: &BTreeMap::new(),
         };
         let before = picture(

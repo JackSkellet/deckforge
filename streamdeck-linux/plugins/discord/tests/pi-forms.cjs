@@ -148,7 +148,11 @@ for (const [action, definition] of Object.entries(schema)) {
     ["voice"],
   );
   assert.equal(pi.get("icon").value, "dynamic");
-  assert.equal(pi.get("icon").selectedOptions[0].disabled, true);
+  assert.equal(pi.get("icon").selectedOptions[0].disabled, false);
+  pi.change("icon", "static");
+  assert.equal(pi.saved().icon, "static");
+  pi.change("icon", "dynamic");
+  assert.equal(pi.saved().icon, "dynamic");
   pi.change("server", "g2");
   assert.equal(Object.hasOwn(pi.saved(), "channel"), false);
   assert.equal(pi.get("channel").value, "__deckforge_unselected__");
@@ -164,7 +168,7 @@ for (const [action, definition] of Object.entries(schema)) {
   pi.change("channel", "new");
   assert.equal(pi.saved().channel, "new");
   pi.change("channel", "");
-  assert.equal(pi.saved().channel, "");
+  assert.equal(pi.saved().channel, "[leave]");
   pi.dom.window.close();
 }
 {
@@ -281,3 +285,13 @@ console.log(
     ],
   }),
 );
+
+{const pi=inspector("channel.voice",{server:"g1",channel:"[leave]",icon:"dynamic"});assert.equal(pi.get("channel").value,"");assert.equal(pi.get("icon").selectedOptions[0].disabled,false);pi.change("icon","static");assert.equal(pi.saved().channel,"[leave]");pi.dom.window.close();}
+{
+  const pi = inspector("channel.voice", {server:"g1", channel:"", icon:"static"});
+  pi.change("icon", "dynamic");
+  assert.equal(pi.saved().channel, "", "An unrelated edit must retain a legacy Disconnect value");
+  pi.change("channel", "");
+  assert.equal(pi.saved().channel, "[leave]", "A new explicit Disconnect choice must use the original portable value");
+  pi.dom.window.close();
+}

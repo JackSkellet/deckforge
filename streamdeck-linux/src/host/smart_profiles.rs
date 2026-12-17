@@ -46,6 +46,48 @@ mod tests {
         }}))
     }
     #[test]
+    fn an_inspector_pauses_only_its_device() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut host, base, editor) = fixture(root.path());
+        configure(&mut host, &base, &editor).unwrap();
+        host.add_simulated_device("B", Model::Mini).unwrap();
+        let (fallback_b, editor_b) = host
+            .with_device("B", |host| {
+                let fallback = host.library.active_profile.clone();
+                host.library_command(&json!({"command":"profile_create","name":"Editor B"}))?;
+                let editor = host.library.active_profile.clone();
+                host.select_profile(&fallback, None)?;
+                configure(host, &fallback, &editor)?;
+                host.inspectors.insert(
+                    "editing".into(),
+                    Inspector {
+                        setup: None,
+                        context: "test-inspector-context".into(),
+                        plugin: 0,
+                        child: None,
+                        sender: None,
+                    },
+                );
+                Ok((fallback, editor))
+            })
+            .unwrap();
+        host.route_smart_profiles(&frame("Editor", 100));
+        assert_eq!(host.library.active_profile, editor);
+        host.with_device("B", |host| {
+            assert_eq!(host.library.active_profile, fallback_b);
+            host.inspectors.clear();
+            Ok(())
+        })
+        .unwrap();
+        host.route_smart_profiles(&frame("Editor", 100));
+        host.with_device("B", |host| {
+            assert_eq!(host.library.active_profile, editor_b);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn focus_routes_once_respects_editing_and_preserves_manual_selection_until_app_change() {
         let dir = tempfile::tempdir().unwrap();
         let (mut host, base, editor) = fixture(dir.path());
@@ -394,7 +436,7 @@ pub(super) struct Binding {
     pub name: String,
 }
 impl Binding {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             !self.value.is_empty()
                 && self.value.len() <= 4096
@@ -640,7 +682,6 @@ impl Host {
             self.smart.was_visible = visible;
         }
         if self.smart.editor_paused()
-            || !self.inspectors.is_empty()
             || observed.error.is_some()
             || observed
                 .focus
@@ -654,7 +695,7 @@ impl Host {
             let scope = self.device_scope(&device).unwrap_or_else(|| device.clone());
             let result = self.with_device(&device, |host| {
                 let config = host.smart_config();
-                if !config.enabled {
+                if !config.enabled || !host.inspectors.is_empty() {
                     host.smart.last.remove(&host.scope);
                     return Ok(());
                 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, it, expect, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { SettingsFields } from "./Fields";
@@ -16,6 +16,12 @@ const mixer: MixerConfig = {
   routes: [],
 };
 afterEach(cleanup);
+it("explains Bluetooth volume sync without rewriting settings", () => {
+  const onChange = vi.fn();
+  render(<SettingsFields uuid="com.deckforge.system.bluetooth-volume-sync" controller="Keypad" settings={{}} onChange={onChange} onError={vi.fn()} />);
+  expect(screen.getByText(/Sends the current system volume to the default Bluetooth headset/)).toBeTruthy();
+  expect(onChange).not.toHaveBeenCalled();
+});
 it("edits terminal Text paste shortcuts and preserves them while typing mode is selected", async () => {
   const user=userEvent.setup();let current:any;
   function Harness(){const [settings,setSettings]=useState<RecordValue>({pastedText:"hello",isTypingMode:false,linuxKeyMode:"logical",Future:7});current=settings;return <SettingsFields uuid="com.elgato.streamdeck.system.text" controller="Keypad" settings={settings} onChange={setSettings} onError={vi.fn()} />;}
@@ -588,4 +594,46 @@ it("Open Application keeps imported fields and clears the desktop binding when e
   expect(onChange.mock.calls.at(-1)![0]).toMatchObject({source:"",bundle_id:"",bundle_path:"",is_bundle:false,Future:7});
   await user.selectOptions(screen.getByRole("combobox",{name:"When held"}),"force_kill");
   expect(onChange.mock.calls.at(-1)![0].long_press).toBe("force_kill");
+});
+
+it("clears a hidden numeric draft and keeps text across whole-editor teardown", async () => {
+  const { hasTextDrafts, importTextDrafts } = await import("./transient");
+  const user = userEvent.setup();
+  importTextDrafts({});
+  function Harness() {
+    const [settings, setSettings] = useState<RecordValue>({ fadeType: 1, fadeLen: 2 });
+    return <SettingsFields uuid="com.elgato.streamdeck.soundboard.playaudio" editorKey="fade-test"
+      controller="Keypad" settings={settings} onChange={setSettings} onError={vi.fn()} />;
+  }
+  const view = render(<Harness />);
+  await user.clear(screen.getByLabelText("Fade duration (seconds)"));
+  expect(hasTextDrafts("fade-test")).toBe(true);
+  await user.selectOptions(screen.getByLabelText("Fade"), "0");
+  expect(hasTextDrafts("fade-test")).toBe(false);
+  await user.selectOptions(screen.getByLabelText("Fade"), "1");
+  expect((screen.getByLabelText("Fade duration (seconds)") as HTMLInputElement).value).toBe("2");
+  await user.clear(screen.getByLabelText("Fade duration (seconds)"));
+  view.unmount();
+  expect(hasTextDrafts("fade-test")).toBe(true);
+  importTextDrafts({});
+});
+
+it("applies a chosen audio file to the settings current when the picker resolves", async () => {
+  let resolve!: (path: string) => void;
+  window.deckforge = { request: <T,>() => new Promise<T>((done) => { resolve = (path) => done(path as T); }),
+    onSnapshot: () => () => {} };
+  const onChange = vi.fn();
+  const props = { uuid: "com.elgato.streamdeck.soundboard.playaudio",
+    controller: "Keypad" as const, settings: { path: "old", volume: 20 }, onChange, onError: vi.fn() };
+  try {
+    const view = render(<SettingsFields {...props} />);
+    const choose = screen.getByRole<HTMLButtonElement>("button", { name: "Choose audio…" });
+    fireEvent.click(choose);
+    expect(choose.disabled).toBe(true);
+    view.rerender(<SettingsFields {...props} settings={{ path: "old", volume: 74 }} />);
+    await act(async () => resolve("/new.wav"));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ path: "/new.wav", volume: 74 });
+  } finally {
+    delete window.deckforge;
+  }
 });

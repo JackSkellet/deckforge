@@ -26,6 +26,8 @@ use wry::{PageLoadEvent, WebViewBuilder};
 
 const MAX_IPC: usize = 1024 * 1024;
 const POLL: Duration = Duration::from_millis(200);
+const IDLE_POLL: Duration = Duration::from_secs(1);
+const REDRAW_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const BRIDGE: &str = r#"(() => {
 if (window !== window.top || window.deckforge) return;
 let next=0,lastSnapshot=null;const pending=new Map(),listeners=new Set();
@@ -89,12 +91,16 @@ struct Shared {
     ui_state: Mutex<Value>,
     file_notice: Mutex<Option<Value>>,
     action_files: Mutex<crate::desktop_action_file::Manager>,
+    backup_files: Mutex<crate::desktop_backup_file::Manager>,
     stop: AtomicBool,
     running: AtomicBool,
+    editor_open: AtomicBool,
     refresh_queued: AtomicBool,
     snapshot_queued: AtomicBool,
     picker: AtomicBool,
     importing_reference: AtomicBool,
+    looking_up_plugin: AtomicBool,
+    obs_busy: AtomicBool,
 }
 impl Shared {
     fn notify(&self, event: UiEvent) {
@@ -147,12 +153,16 @@ impl Worker {
             ui_state: Mutex::new(canvas::load(state)),
             file_notice: Mutex::new(None),
             action_files: Mutex::new(Default::default()),
+            backup_files: Mutex::new(Default::default()),
             stop: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            editor_open: AtomicBool::new(false),
             refresh_queued: AtomicBool::new(false),
             snapshot_queued: AtomicBool::new(false),
             picker: AtomicBool::new(false),
             importing_reference: AtomicBool::new(false),
+            looking_up_plugin: AtomicBool::new(false),
+            obs_busy: AtomicBool::new(false),
         });
         let redraw = shared.clone();
         let redraw_sender = sender.clone();
@@ -175,9 +185,27 @@ impl Worker {
                     let message=match &result {Ok(m)=>m.clone(),Err(e)=>format!("Could not open file: {e}")};
                     *work.file_notice.lock().unwrap()=Some(json!({"id":uuid::Uuid::new_v4().to_string(),"error":result.is_err(),"message":message}));
                 }
-                refresh(&controller, &work, &window, &mut icon_watch);
+                let mut next_refresh_at = Instant::now();
+                let mut deferred_refresh = false;
+                if work.editor_open.load(Ordering::Acquire) {
+                    refresh(&controller, &work, &window, &mut icon_watch);
+                    next_refresh_at = Instant::now() + REDRAW_MIN_INTERVAL;
+                } else {
+                    refresh_running(&controller, &work, &window);
+                }
                 while !work.stop.load(Ordering::Acquire) {
-                    match receiver.recv_timeout(POLL) {
+                    let editor_open = work.editor_open.load(Ordering::Acquire);
+                    let wait = if !editor_open {
+                        deferred_refresh = false;
+                        IDLE_POLL
+                    } else if deferred_refresh {
+                        next_refresh_at.saturating_duration_since(Instant::now())
+                    } else {
+                        POLL
+                    };
+                    let mut force_refresh = false;
+                    let mut wants_refresh = false;
+                    match receiver.recv_timeout(wait) {
                         Ok(Job::ApplicationIcon { generation, id, path }) => {
                             let result = path.map_err(anyhow::Error::msg).and_then(|path| {
                                 path.map(|p| crate::system_app::icon_png(&p)).transpose()
@@ -204,6 +232,39 @@ impl Worker {
                                     picker.picker.store(false, Ordering::Release);
                                     reply(&picker, generation, request.id, result);
                                 });
+                            } else if request.method == "obs_bridge" {
+                                if work.obs_busy.swap(true, Ordering::AcqRel) {
+                                    reply(&work, generation, request.id, Err(anyhow::anyhow!("An OBS request is already running")));
+                                    continue;
+                                }
+                                let obs = work.clone();
+                                let id = request.id.clone();
+                                let spawned = std::thread::Builder::new().name("obs-bridge".into()).spawn(move || {
+                                    let result = crate::obs_bridge::request(&request.payload);
+                                    obs.obs_busy.store(false, Ordering::Release);
+                                    reply(&obs, generation, request.id, result);
+                                });
+                                if let Err(error) = spawned {
+                                    work.obs_busy.store(false, Ordering::Release);
+                                    reply(&work, generation, id, Err(error.into()));
+                                }
+                            } else if request.method == "missing_plugin_lookup" {
+                                if work.looking_up_plugin.swap(true, Ordering::AcqRel) {
+                                    reply(&work, generation, request.id, Err(anyhow::anyhow!("A plugin lookup is already running")));
+                                    continue;
+                                }
+                                let lookup = work.clone();
+                                let lookup_controller = controller.clone();
+                                let request_id = request.id.clone();
+                                let spawned = std::thread::Builder::new().name("missing-plugin-lookup".into()).spawn(move || {
+                                    let result = lookup_controller.missing_plugin_lookup(request.payload);
+                                    lookup.looking_up_plugin.store(false, Ordering::Release);
+                                    reply(&lookup, generation, request.id, result);
+                                });
+                                if let Err(error) = spawned {
+                                    work.looking_up_plugin.store(false, Ordering::Release);
+                                    reply(&work, generation, request_id, Err(error.into()));
+                                }
                             } else if matches!(
                                 request.method.as_str(),
                                 "reference_import"
@@ -257,20 +318,41 @@ impl Worker {
                                 if request.method == "ui_ready" {
                                     work.notify(UiEvent::Ready(generation));
                                 }
+                                force_refresh = true;
                             }
                         }
                         Ok(Job::OpenFile(path)) => {
                             let result = open_file(&controller, &work, &path, None);
                             let message = match &result { Ok(message)=>message.clone(),Err(error)=>format!("Could not open file: {error}") };
                             *work.file_notice.lock().unwrap() = Some(json!({"id":uuid::Uuid::new_v4().to_string(),"error":result.is_err(),"message":message}));
+                            force_refresh = true;
                         }
                         Ok(Job::Refresh) => {
                             work.refresh_queued.store(false, Ordering::Release);
+                            wants_refresh = true;
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            wants_refresh = true;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    refresh(&controller, &work, &window, &mut icon_watch);
+                    if !work.editor_open.load(Ordering::Acquire) {
+                        deferred_refresh = false;
+                        refresh_running(&controller, &work, &window);
+                    } else if force_refresh {
+                        deferred_refresh = false;
+                        refresh(&controller, &work, &window, &mut icon_watch);
+                        next_refresh_at = Instant::now() + REDRAW_MIN_INTERVAL;
+                    } else if wants_refresh {
+                        let now = Instant::now();
+                        if now >= next_refresh_at {
+                            deferred_refresh = false;
+                            refresh(&controller, &work, &window, &mut icon_watch);
+                            next_refresh_at = now + REDRAW_MIN_INTERVAL;
+                        } else {
+                            deferred_refresh = true;
+                        }
+                    }
                 }
             })?;
         Ok(Self {
@@ -280,21 +362,27 @@ impl Worker {
         })
     }
 }
+fn refresh_running(controller: &Controller, shared: &Shared, window: &Window) -> bool {
+    let running = controller.is_running();
+    shared.running.store(running, Ordering::Release);
+    if !running {
+        window.request(Command::Quit);
+    }
+    running
+}
 fn refresh(
     controller: &Controller,
     shared: &Shared,
     window: &Window,
     icons: &mut crate::icon_pack_watch::Watch,
 ) {
-    let running = controller.is_running();
-    shared.running.store(running, Ordering::Release);
-    if !running {
-        window.request(Command::Quit);
+    if !refresh_running(controller, shared, window) {
         return;
     }
     let mut snapshot = controller.snapshot();
     snapshot["icon_library"] = json!(icons.poll());
     snapshot["pending_action_file"] = shared.action_files.lock().unwrap().snapshot();
+    snapshot["pending_backup_review"] = shared.backup_files.lock().unwrap().snapshot();
     if let Some(notice) = shared.file_notice.lock().unwrap().as_ref() {
         snapshot["file_open"] = notice.clone();
     }
@@ -327,6 +415,36 @@ fn js_json(value: &Value) -> String {
 fn trusted_document(uri: &str) -> bool {
     uri == "about:blank" || uri.starts_with("about:blank#")
 }
+fn valid_request_id(id: &Value) -> bool {
+    id.as_u64().is_some() || id.as_str().is_some_and(|s| s.len() <= 128)
+}
+
+fn rejected_request_id(origin: &str, body: &str) -> Option<Value> {
+    if !trusted_document(origin) || body.len() > MAX_IPC {
+        return None;
+    }
+    let mut message: Value = serde_json::from_str(body).ok()?;
+    let id = message.get_mut("id")?.take();
+    valid_request_id(&id).then_some(id)
+}
+
+fn clear_restored_drafts(state: &mut Value) {
+    let contexts: Vec<String> = state["drafts"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(drafts) = state["textDrafts"].as_object_mut() {
+        drafts.retain(|key, _| key.starts_with("global-font-settings:"));
+    }
+    if let Some(drafts) = state["formDrafts"].as_object_mut() {
+        drafts.retain(|key, _| {
+            key == "icon-composer:global"
+                || (!key.starts_with("icon-composer:")
+                    && !contexts.iter().any(|context| key.contains(context)))
+        });
+    }
+}
+
 fn parse_request(origin: &str, body: &str) -> Result<Request> {
     ensure!(
         trusted_document(origin),
@@ -334,10 +452,7 @@ fn parse_request(origin: &str, body: &str) -> Result<Request> {
     );
     ensure!(body.len() <= MAX_IPC, "Editor request exceeds 1 MiB");
     let request: Request = serde_json::from_str(body).context("Invalid editor request")?;
-    ensure!(
-        request.id.as_u64().is_some() || request.id.as_str().is_some_and(|s| s.len() <= 128),
-        "Invalid editor request ID"
-    );
+    ensure!(valid_request_id(&request.id), "Invalid editor request ID");
     ensure!(request.method.len() <= 64, "Invalid editor method");
     Ok(request)
 }
@@ -362,14 +477,32 @@ fn open_file(
             .unwrap_or("")
             .to_owned()
     });
-    if crate::file_open::kind(path)? == crate::file_open::Kind::Action {
+    if crate::file_open::kind(path)? == crate::file_open::Kind::Backup {
+        ensure!(
+            shared.action_files.lock().unwrap().snapshot().is_null()
+                && controller.snapshot()["pending_icon_pack_review"].is_null(),
+            "Finish or cancel the current import review before opening a backup"
+        );
         shared
-            .action_files
+            .backup_files
             .lock()
             .unwrap()
-            .prepare(controller, path, device, None)
+            .prepare(controller, path, None)?;
+        Ok("Review the backup before replacing profiles.".into())
     } else {
-        controller.open_desktop_file_on(path, &device)
+        ensure!(
+            shared.backup_files.lock().unwrap().snapshot().is_null(),
+            "Finish or cancel the backup review before opening another file"
+        );
+        if crate::file_open::kind(path)? == crate::file_open::Kind::Action {
+            shared
+                .action_files
+                .lock()
+                .unwrap()
+                .prepare(controller, path, device, None)
+        } else {
+            controller.open_desktop_file_on(path, &device)
+        }
     }
 }
 
@@ -382,11 +515,63 @@ fn dispatch(
     payload: Value,
 ) -> Result<Value> {
     match method {
-        "snapshot" => Ok(shared.latest.lock().unwrap().snapshot.clone()),
+        "snapshot" => {
+            let cached = shared.latest.lock().unwrap().snapshot.clone();
+            if cached.is_null() {
+                Ok(controller.snapshot())
+            } else {
+                Ok(cached)
+            }
+        }
         "icon_packs" => controller.icon_packs(&payload),
+        "icon_composer" => controller.icon_composer(&payload),
         "command_output" => controller.command_output(&payload),
         "application_catalog" => Ok(serde_json::to_value(crate::system_app::catalog())?),
-        "obs_bridge" => crate::obs_bridge::request(&payload),
+        "profile_backups" => {
+            let result = match payload["operation"].as_str() {
+                Some("inspect") => shared.backup_files.lock().unwrap().prepare(
+                    controller,
+                    Path::new(payload["path"].as_str().context("Backup path missing")?),
+                    payload["review_id"].as_str(),
+                )?,
+                Some("restore") => shared
+                    .backup_files
+                    .lock()
+                    .unwrap()
+                    .restore(controller, &payload)?,
+                Some("cancel") => {
+                    shared.backup_files.lock().unwrap().cancel(
+                        payload["review_id"]
+                            .as_str()
+                            .context("Backup review missing")?,
+                    )?;
+                    *shared.file_notice.lock().unwrap() = Some(
+                        json!({"id":uuid::Uuid::new_v4().to_string(),"error":false,"message":"Backup restore cancelled."}),
+                    );
+                    Value::Null
+                }
+                _ => controller.profile_backups(&payload)?,
+            };
+            if result["restored"] == true {
+                let mut state = shared.ui_state.lock().unwrap();
+                clear_restored_drafts(&mut state);
+                state["drafts"] = json!({});
+                state["selections"] = json!({});
+                for key in [
+                    "selected",
+                    "libraryEdit",
+                    "copyProfile",
+                    "cropEdit",
+                    "smartEdit",
+                    "actionFileChoice",
+                    "childAppearance",
+                ] {
+                    state[key] = Value::Null;
+                }
+                state["formDrafts"]["profile-backup-review"] = Value::Null;
+            }
+            Ok(result)
+        }
         "bundled_plugins" => Ok(serde_json::to_value(crate::bundled_plugins::list()?)?),
         "fonts" => Ok(serde_json::to_value(crate::appearance::font_families()?)?),
         "marketplace" => {
@@ -511,7 +696,15 @@ fn dispatch(
             Ok(Value::Null)
         }
         "startup_status" | "startup_set" => {
-            let simulate = shared.latest.lock().unwrap().snapshot["simulate"] == true;
+            let simulate = {
+                let latest = shared.latest.lock().unwrap();
+                if latest.snapshot.is_null() {
+                    drop(latest);
+                    controller.snapshot()["simulate"] == true
+                } else {
+                    latest.snapshot["simulate"] == true
+                }
+            };
             let startup = crate::startup::Startup::current(state, simulate)?;
             let status = if method == "startup_set" {
                 startup.set_enabled(
@@ -555,6 +748,13 @@ fn pick_file(payload: &Value) -> Result<Value> {
         "profile" => dialog
             .add_filter("Stream Deck profile", &["streamDeckProfile"])
             .pick_file(),
+        "profile_backup" => dialog
+            .add_filter("Stream Deck profiles backup", &["streamDeckProfilesBackup"])
+            .pick_file(),
+        "export_backup" => dialog
+            .add_filter("Stream Deck profiles backup", &["streamDeckProfilesBackup"])
+            .set_file_name("Profiles.streamDeckProfilesBackup")
+            .save_file(),
         "action" => dialog
             .add_filter("Stream Deck action", &["streamDeckAction"])
             .pick_file(),
@@ -562,8 +762,15 @@ fn pick_file(payload: &Value) -> Result<Value> {
             .add_filter("Stream Deck action", &["streamDeckAction"])
             .set_file_name("Action.streamDeckAction")
             .save_file(),
+        "export_icon" => dialog
+            .add_filter("PNG image", &["png"])
+            .set_file_name("icon.png")
+            .save_file(),
         "image" => dialog
-            .add_filter("Image", &["png", "jpg", "jpeg", "gif", "svg", "webp"])
+            .add_filter(
+                "Image",
+                &["png", "jpg", "jpeg", "gif", "svg", "webp", "apng"],
+            )
             .pick_file(),
         "audio" => dialog
             .add_filter("Audio", &["wav", "mp3", "ogg", "flac", "m4a"])
@@ -605,9 +812,11 @@ pub fn run(
 ) -> Result<()> {
     let window = Window::new(!background);
     window.track_smart_visibility(controller.smart_visibility());
+    controller.set_editor_visible(!background);
     let endpoint = window.clone();
     let link_window = window.clone();
     let link_controller = controller.clone();
+    let visibility_controller = controller.clone();
     let worker = Worker::start(controller, state, window.clone(), initial_file)?;
     let file_sender = worker.sender.clone();
     let file_window = window.clone();
@@ -665,6 +874,13 @@ pub fn run(
     while worker.shared.running.load(Ordering::Acquire) && !window.quitting() {
         if !window.wait() {
             continue;
+        }
+        visibility_controller.set_editor_visible(true);
+        worker.shared.editor_open.store(true, Ordering::Release);
+        if !worker.shared.refresh_queued.swap(true, Ordering::AcqRel)
+            && worker.sender.try_send(Job::Refresh).is_err()
+        {
+            worker.shared.refresh_queued.store(false, Ordering::Release);
         }
         if event_loop.is_none() {
             event_loop = Some(EventLoopBuilder::<UiEvent>::with_user_event().build());
@@ -743,7 +959,19 @@ pub fn run(
                         }
                     }
                     Err(error) => {
-                        eprintln!("Editor bridge rejected request: {error}");
+                        if let Some(id) =
+                            rejected_request_id(&request.uri().to_string(), request.body())
+                        {
+                            let _ = ipc_proxy.send_event(UiEvent::Reply {
+                                generation,
+                                script: format!(
+                                    "window.__deckforgeReceive({});",
+                                    js_json(&json!({"id":id,"error":error.to_string()}))
+                                ),
+                            });
+                        } else {
+                            eprintln!("Editor bridge rejected request: {error}");
+                        }
                     }
                 }
             })
@@ -782,12 +1010,12 @@ pub fn run(
                 Event::UserEvent(UiEvent::Wake)=>{},
                 Event::UserEvent(UiEvent::Snapshot)=>{
                     worker.shared.snapshot_queued.store(false,Ordering::Release);
-                    if loaded {let script=worker.shared.latest.lock().unwrap().script.clone();let _=webview.evaluate_script(&script);}
+                    if loaded {let script=worker.shared.latest.lock().unwrap().script.clone();if !script.is_empty(){let _=webview.evaluate_script(&script);}}
                 }
                 Event::UserEvent(UiEvent::Reply{generation:reply_generation,script}) if reply_generation==generation=>{let _=webview.evaluate_script(&script);}
                 Event::UserEvent(UiEvent::Loaded(current)) if current==generation=>{
                     loaded=true;worker.shared.snapshot_queued.store(false,Ordering::Release);
-                    let script=worker.shared.latest.lock().unwrap().script.clone();let _=webview.evaluate_script(&script);
+                    let script=worker.shared.latest.lock().unwrap().script.clone();if !script.is_empty(){let _=webview.evaluate_script(&script);}
                 }
                 Event::UserEvent(UiEvent::Ready(current)) if current==generation&&!ready=>{
                     ready=true;
@@ -822,14 +1050,29 @@ pub fn run(
             else if focus{window.minimized(false);native.set_minimized(false);native.set_focus();}
         });
         *worker.shared.proxy.lock().unwrap() = None;
+        worker.shared.editor_open.store(false, Ordering::Release);
+        worker
+            .shared
+            .snapshot_queued
+            .store(false, Ordering::Release);
+        {
+            let mut latest = worker.shared.latest.lock().unwrap();
+            latest.snapshot = Value::Null;
+            latest.script.clear();
+        }
+        visibility_controller.set_editor_visible(false);
+        {
+            use webkit2gtk::WebViewExt;
+            use wry::WebViewExtUnix;
+            webview.webview().terminate_web_process();
+        }
         drop(webview);
         drop(native);
-        // The GTK loop has stopped. Deliver queued surface destruction before
-        // sleeping in background mode, or KWin can retain a ghost editor as the
-        // foreground window and suppress Smart Profile fallback.
-        if let Some(display) = gtk::gdk::Display::default() {
-            display.flush();
-        }
+        // The GTK loop has stopped. Drain queued GTK/GLib/WebKit teardown
+        // callbacks and flush surface destruction before sleeping in background
+        // mode, so WebKitWebProcess, VBlankMonitor, and ghost KWin surfaces do
+        // not linger while hidden.
+        drain_gtk_teardown();
         window.detach();
         ensure!(
             exit == 0,
@@ -842,6 +1085,29 @@ pub fn run(
             .map_err(anyhow::Error::msg)?;
     }
     Ok(())
+}
+fn drain_gtk_teardown() {
+    let context = gtk::glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut idle_rounds = 0u8;
+    while Instant::now() < deadline {
+        let mut progressed = false;
+        while context.iteration(false) {
+            progressed = true;
+        }
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.flush();
+        }
+        if progressed {
+            idle_rounds = 0;
+        } else {
+            idle_rounds += 1;
+            if idle_rounds >= 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 fn capture_webkit(view: &wry::WebView, path: PathBuf, proxy: EventLoopProxy<UiEvent>) {
     use webkit2gtk::WebViewExt;
@@ -872,6 +1138,33 @@ fn capture_webkit(view: &wry::WebView, path: PathBuf, proxy: EventLoopProxy<UiEv
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_editor_messages_correlate_errors_only_for_valid_ids() {
+        let body = r#"{"id":17,"method":false}"#;
+        assert!(parse_request("about:blank", body).is_err());
+        assert_eq!(rejected_request_id("about:blank", body), Some(json!(17)));
+        assert_eq!(rejected_request_id("https://example.com", body), None);
+        assert_eq!(rejected_request_id("about:blank", r#"{"id":[]}"#), None);
+    }
+
+    #[test]
+    fn restore_keeps_global_drafts_and_clears_child_contexts() {
+        let mut state = json!({
+            "drafts":{"known-child":{}},
+            "textDrafts":{"child:unknown":1,"global-font-settings:family":2},
+            "formDrafts":{"icon-composer:global":3,"icon-composer:unknown-child":4,"edit:known-child":5,"independent":6}
+        });
+        clear_restored_drafts(&mut state);
+        assert_eq!(
+            state["textDrafts"],
+            json!({"global-font-settings:family":2})
+        );
+        assert_eq!(
+            state["formDrafts"],
+            json!({"icon-composer:global":3,"independent":6})
+        );
+    }
+
     #[test]
     fn bridge_rejects_remote_documents_large_bodies_and_invalid_ids() {
         let body = r#"{"id":1,"method":"snapshot","payload":{}}"#;

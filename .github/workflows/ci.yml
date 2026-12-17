@@ -37,3 +37,12 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         run: cargo test --locked
+      - name: Discord plugin formatting
+        working-directory: streamdeck-linux/plugins/discord
+        run: cargo fmt --check
+      - name: Discord plugin lints
+        working-directory: streamdeck-linux/plugins/discord
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Discord plugin tests
+        working-directory: streamdeck-linux/plugins/discord
+        run: cargo test --locked

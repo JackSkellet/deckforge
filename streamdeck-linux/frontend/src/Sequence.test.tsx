@@ -583,3 +583,23 @@ it("Key Logic edits fixed gestures and excludes manifest opt-outs", async () => 
   expect(changed.Actions[1].UUID).toBe("test.key");
   expect(changed.Future).toBe(9);
 });
+
+it.each(["button", "Delete"])("drops removed child text through %s and preserves sibling text", async (control) => {
+  const { setTextDraft, hasTextDrafts, importTextDrafts } = await import("./transient");
+  importTextDrafts({});
+  setTextDraft("root/a:Advanced settings", { text: "{", source: "{}" });
+  setTextDraft("root/b:Advanced settings", { text: "{", source: "{}" });
+  const raw = { Actions: [{ ActionID: "a", UUID: "example", Name: "First" }, { ActionID: "b", UUID: "example", Name: "Second" }] };
+  const onChange = vi.fn();
+  render(<Sequence raw={raw} uuid={STACK} scope="root" onChange={onChange}
+    actions={[]} outputs={[]} onError={vi.fn()} />);
+  if (control === "Delete") {
+    const row = screen.getByRole("button", { name: "1 First" });
+    fireEvent.click(row);
+    fireEvent.keyDown(row, { key: "Delete" });
+  } else fireEvent.click(screen.getByRole("button", { name: "Remove action 1" }));
+  expect(onChange).toHaveBeenCalledWith({ Actions: [raw.Actions[1]] });
+  expect(hasTextDrafts("root/a")).toBe(false);
+  expect(hasTextDrafts("root/b")).toBe(true);
+  importTextDrafts({});
+});

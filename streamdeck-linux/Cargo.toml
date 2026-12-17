@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 wayland-client = "0.31"
-x11rb = { version = "0.13", features = ["res"] }
+x11rb = { version = "0.13", features = ["res", "xfixes"] }
 x11rb-protocol = { version = "0.13", features = ["std"] }
 xkbcommon-dl = { version = "0.4", features = ["x11"] }
 anyhow = "1"
@@ -19,6 +19,8 @@ clap = { version = "4", features = ["derive"] }
 csscolorparser = "0.7"
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 fontdue = "0.9"
+harfrust = "0.12"
+ttf-parser = "0.25"
 futures-util = "0.3"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 gif = "0.14"
@@ -30,7 +32,7 @@ percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
-resvg = "0.48"
+resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 tao = "0.37"
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
@@ -56,7 +58,8 @@ zeroize = "1"
 cairo-rs = { version = "0.18", features = ["png"] }
 freedesktop-icons = "0.4.0"
 
-[dev-dependencies]
-wl-clipboard-rs = "=0.9.3"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[dev-dependencies]
+wl-clipboard-rs = "=0.9.3"

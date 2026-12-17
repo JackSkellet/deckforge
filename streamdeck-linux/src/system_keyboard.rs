@@ -210,7 +210,11 @@ impl Keyboard {
     /// Creates the keyboard and waits one second for userspace discovery, as in
     /// the kernel example. Call from the input worker, never under the host mutex.
     /// The grace period is not proof that a compositor has attached to the device.
-    pub fn new() -> Result<Self> {
+    pub fn new(cancelled: Arc<AtomicBool>) -> Result<Self> {
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "Keyboard preparation cancelled"
+        );
         let device = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -253,10 +257,14 @@ impl Keyboard {
         let keyboard = Self {
             device: Some(device),
             ownership: Ownership::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled,
         };
-        thread::sleep(Duration::from_secs(1));
+        wait_for_uinput_registration(&keyboard.cancelled)?;
         Ok(keyboard)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.device.is_some()
     }
 
     pub fn press(&mut self, keys: &[u16]) -> Result<u64> {
@@ -361,7 +369,22 @@ fn event_frame(keys: &[u16], value: i32) -> Vec<u8> {
     debug_assert_eq!(EV_SYN, 0);
     bytes
 }
-fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn wait_for_uinput_registration(stop: &AtomicBool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        ensure!(
+            !stop.load(Ordering::Acquire),
+            "Virtual input setup cancelled"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+pub(crate) fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let mut offset = 0;
     let start = Instant::now();
     while offset < bytes.len() {
@@ -911,6 +934,19 @@ mod tests {
         assert!(keyboard.ownership.press_order.is_empty());
     }
     #[test]
+    fn uinput_registration_wait_observes_shutdown() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                stop.store(true, Ordering::Release);
+            });
+            assert!(wait_for_uinput_registration(&stop).is_err());
+        });
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+    #[test]
     fn uinput_f24_only_with_explicit_environment_gate() -> Result<()> {
         // Normal tests, including --include-ignored, never create an input device.
         if std::env::var("DECKFORGE_TEST_UINPUT").as_deref() != Ok("1") {
@@ -941,7 +977,7 @@ mod tests {
             !path.exists()
         }
         let before = devices()?;
-        let mut keyboard = match Keyboard::new() {
+        let mut keyboard = match Keyboard::new(Arc::new(AtomicBool::new(false))) {
             Ok(keyboard) => keyboard,
             Err(error)
                 if error.chain().any(|cause| {

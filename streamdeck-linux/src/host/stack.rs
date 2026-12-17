@@ -128,18 +128,29 @@ impl Host {
         {
             bail!("Stack selection is out of range");
         }
-        if reset_gesture {
-            self.stack_gestures.remove(context);
-            self.stack_cooldown.remove(context);
-        }
+        let reset = |host: &mut Host| {
+            if reset_gesture {
+                host.stack_gestures.remove(context);
+                host.stack_cooldown.remove(context);
+            }
+        };
         if parent.active_stack_index() == index && parent.settings["CurrentIdx"] == index {
+            reset(self);
             return Ok(());
         }
-        self.sync_visible();
+        let original = parent.clone();
+        let old_slots = self.slots.clone();
         parent.settings["CurrentIdx"] = json!(index);
         parent.raw["Settings"] = parent.settings.clone();
-        self.library.update(&parent);
-        self.refresh_page()
+        self.store_slot(parent);
+        if let Err(error) = self.persist() {
+            self.store_slot(original);
+            return Err(error);
+        }
+        // Refresh against the old projection for the child's SDK lifecycle.
+        self.slots = old_slots;
+        reset(self);
+        self.refresh_page_impl(false)
     }
     pub(super) fn save_stack(&mut self, context: &str, raw: Value) -> Result<()> {
         self.editable()?;
@@ -172,15 +183,15 @@ impl Host {
                 bail!("{} does not support dials", child.name);
             }
         }
-        self.sync_visible();
-        self.stack_gestures.remove(context);
-        self.stack_cooldown.remove(context);
-        self.library.update(&parent);
-        self.refresh_page()?;
-        for child in parent.children.iter().flatten() {
+        self.commit_container_change(&parent, |host| {
+            host.stack_gestures.remove(context);
+            host.stack_cooldown.remove(context);
+        })?;
+        for child in parent.flatten().into_iter().skip(1) {
             if old
                 .iter()
                 .flatten()
+                .flat_map(Slot::flatten)
                 .any(|old| old.context == child.context && old.settings != child.settings)
                 && self.visible_slot(&child.context).is_some()
             {
@@ -221,5 +232,46 @@ pub(super) fn mark(image: &mut DynamicImage) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_stack_selection_preserves_active_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(dir.path());
+        host.actions[0].controllers.push("Encoder".into());
+        host.actions.push(action());
+        host.assign("Encoder", 0, dial_stack::UUID).unwrap();
+        let context = host
+            .slots
+            .iter()
+            .find(|slot| slot.uuid == dial_stack::UUID)
+            .unwrap()
+            .context
+            .clone();
+        host.save_stack(
+            &context,
+            json!({"Actions":[
+            {"UUID":"test.action","ActionID":"a"},{"UUID":"test.action","ActionID":"b"}
+        ],"Settings":{"CurrentIdx":0}}),
+        )
+        .unwrap();
+        let before = host.visible_slot(&context).unwrap().children[0][0]
+            .context
+            .clone();
+        host.state_path = dir.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(host.select_stack(&context, 1, true).is_err());
+        let slot = host.visible_slot(&context).unwrap();
+        assert_eq!(slot.settings["CurrentIdx"], 0);
+        assert_eq!(
+            host.library.slot(&context).unwrap().settings["CurrentIdx"],
+            0
+        );
+        assert_eq!(slot.children[0][slot.active_stack_index()].context, before);
     }
 }

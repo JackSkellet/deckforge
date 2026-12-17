@@ -103,36 +103,73 @@ pub(super) fn remove_source(
             .is_some_and(|s| s.context == anchor.context),
         "Cut source changed; cut the action again"
     );
-    let positional = positional(&parent);
+    remove_child(&mut parent, child.branch, child.index, actions)?;
+    ensure!(library.update(&parent), "Source container missing");
+    finish(library, actions)
+}
+
+fn remove_child(parent: &mut Slot, branch: usize, index: usize, actions: &[Action]) -> Result<()> {
+    let positional = positional(parent);
     let multi = multiaction::container(&parent.uuid);
-    let selected = selection(&parent)?;
+    let selected = selection(parent)?;
     parent.sync_children_raw();
     if positional {
-        parent.raw["Actions"][child.branch] = json!({"Actions":[]});
-        parent.children[child.branch].clear();
+        parent.raw["Actions"][branch] = json!({"Actions":[]});
+        parent.children[branch].clear();
     } else {
         let list = if multi {
-            &mut parent.raw["Actions"][child.branch]["Actions"]
+            &mut parent.raw["Actions"][branch]["Actions"]
         } else {
             &mut parent.raw["Actions"]
         };
         list.as_array_mut()
             .context("Source container list missing")?
-            .remove(child.index);
-        parent.children[child.branch].remove(child.index);
+            .remove(index);
+        parent.children[branch].remove(index);
         if !multi {
             let current = selected.unwrap_or(0);
-            let index = current
-                .saturating_sub(usize::from(child.index < current))
+            let next = current
+                .saturating_sub(usize::from(index < current))
                 .min(parent.children[0].len().saturating_sub(1));
-            if parent.settings["CurrentIdx"] != json!(index) {
-                select(&mut parent, index);
+            if parent.settings["CurrentIdx"] != json!(next) {
+                select(parent, next);
             }
         }
     }
-    rehydrate(&mut parent, actions)?;
-    ensure!(library.update(&parent), "Source container missing");
-    finish(library, actions)
+    rehydrate(parent, actions)
+}
+
+pub(in crate::host) fn prune_matching_children(
+    root: &mut Slot,
+    actions: &[Action],
+    matches: &impl Fn(&Slot) -> bool,
+) -> Result<()> {
+    root.hydrate_children(actions)?;
+    prune_hydrated_children(root, actions, matches)?;
+    Ok(())
+}
+
+fn prune_hydrated_children(
+    parent: &mut Slot,
+    actions: &[Action],
+    matches: &impl Fn(&Slot) -> bool,
+) -> Result<bool> {
+    let mut changed = false;
+    for branch in 0..parent.children.len() {
+        for index in (0..parent.children[branch].len()).rev() {
+            let child = &mut parent.children[branch][index];
+            if matches(child) {
+                remove_child(parent, branch, index, actions)?;
+                changed = true;
+            } else {
+                changed |= prune_hydrated_children(child, actions, matches)?;
+            }
+        }
+    }
+    if changed {
+        parent.sync_children_raw();
+    }
+    Ok(changed)
 }
 
 pub(super) fn finish(library: &mut Library, actions: &[Action]) -> Result<()> {
@@ -319,19 +356,32 @@ impl Host {
                 .context("Paste position missing")?,
         )?;
         let branch = usize::try_from(request["branch"].as_u64().context("Paste branch missing")?)?;
-        let source = self
-            .clipboard
-            .as_ref()
-            .context("Action clipboard is empty")?;
-        let source = if source.cut {
-            let latest = capture(&self.library, &source.anchor.context, true)?;
-            ensure!(
-                !stale(&source.anchor, &latest.anchor),
-                "Cut source changed; cut the action again"
-            );
-            latest
+        let command = request["command"].as_str().unwrap_or("child_paste");
+        let source = if command == "child_transfer" {
+            capture(
+                &self.library,
+                request["source_context"]
+                    .as_str()
+                    .context("Drag source missing")?,
+                !request["copy"]
+                    .as_bool()
+                    .context("Copy must be true or false")?,
+            )?
         } else {
-            source.clone()
+            let source = self
+                .clipboard
+                .as_ref()
+                .context("Action clipboard is empty")?;
+            if source.cut {
+                let latest = capture(&self.library, &source.anchor.context, true)?;
+                ensure!(
+                    !stale(&source.anchor, &latest.anchor),
+                    "Cut source changed; cut the action again"
+                );
+                latest
+            } else {
+                source.clone()
+            }
         };
         ensure!(
             source.pages.is_empty() || source.slot.model.profile_compatible(current.model),
@@ -383,7 +433,7 @@ impl Host {
         ensure!(next.update(&candidate), "Destination container disappeared");
         next.current_mut()?.pages.extend(pages);
         finish(&mut next, &self.actions)?;
-        self.publish_transfer(next, &source, "child_paste")
+        self.publish_transfer(next, &source, command)
     }
 }
 
@@ -400,6 +450,101 @@ mod tests {
         let expected = host.slot_any(parent).unwrap().raw.clone();
         host.transfer_command(&json!({"command":"child_paste","context":parent,
             "branch":branch,"index":index,"expected":expected}))
+    }
+    #[test]
+    fn configured_drop_preserves_clipboard_resources_and_undo_then_moves_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = fixture(dir.path());
+        host.actions.push(super::super::wheel::action());
+        let source = host.slots[0].context.clone();
+        host.slots[0].settings = json!({"value": 42});
+        let resource = dir.path().join("resource.txt");
+        fs::write(&resource, b"drop resource").unwrap();
+        let slot = host.slots[0].clone();
+        host.set_resources(&slot, json!({"file":resource})).unwrap();
+        host.transfer_command(&json!({"command":"slot_copy","context":source}))
+            .unwrap();
+        let clipboard = host.clipboard_snapshot();
+        host.assign("Encoder", 0, crate::action_wheel::UUID)
+            .unwrap();
+        let parent = host
+            .slots
+            .iter()
+            .find(|s| s.uuid == crate::action_wheel::UUID)
+            .unwrap()
+            .context
+            .clone();
+        let request = |host: &Host, copy| {
+            json!({"command":"child_transfer","context":parent,
+            "source_context":source,"copy":copy,"branch":0,"index":0,"expected":host.slot_any(&parent).unwrap().raw})
+        };
+        let copy = request(&host, true);
+        super::super::super::apply_control(&mut host, copy).unwrap();
+        let child = &host.slot_any(&parent).unwrap().children[0][0];
+        assert_eq!(child.settings, json!({"value":42}));
+        assert_eq!(
+            child.resources.as_ref().unwrap()["file"],
+            resource.to_str().unwrap()
+        );
+        assert_ne!(child.context, source);
+        assert!(host.slot_any(&source).is_some());
+        assert_eq!(host.clipboard_snapshot(), clipboard);
+        assert_eq!(host.history.snapshot()["undo"], "Move or copy action");
+        let revision = host.history.snapshot()["revision"].clone();
+        super::super::super::apply_control(
+            &mut host,
+            json!({"command":"history_undo","expected_revision":revision}),
+        )
+        .unwrap();
+        assert!(host.slot_any(&parent).unwrap().children[0].is_empty());
+        assert!(host.slot_any(&source).is_some());
+        let revision = host.history.snapshot()["revision"].clone();
+        super::super::super::apply_control(
+            &mut host,
+            json!({"command":"history_redo","expected_revision":revision}),
+        )
+        .unwrap();
+        assert_eq!(
+            host.slot_any(&parent).unwrap().children[0][0].settings,
+            json!({"value":42})
+        );
+        let expected = host.slot_any(&parent).unwrap().raw.clone();
+        let state = host.state_path.clone();
+        host.state_path = dir.path().join("directory");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(host.transfer_command(&request(&host, false)).is_err());
+        assert!(host.slot_any(&source).is_some());
+        assert_eq!(host.slot_any(&parent).unwrap().raw, expected);
+        assert_eq!(host.clipboard_snapshot(), clipboard);
+        host.state_path = state;
+        host.transfer_command(&request(&host, false)).unwrap();
+        assert!(!host.slots.iter().any(|s| s.context == source));
+        assert_eq!(host.slot_any(&parent).unwrap().children[0].len(), 2);
+        assert_eq!(host.clipboard_snapshot(), clipboard);
+    }
+    #[test]
+    fn configured_drop_rejects_stale_target_incompatible_actions_and_self_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = fixture(dir.path());
+        let source = host.slots[0].context.clone();
+        host.assign("Keypad", 1, multiaction::ROUTINE).unwrap();
+        let parent = host
+            .slots
+            .iter()
+            .find(|s| s.index == 1)
+            .unwrap()
+            .context
+            .clone();
+        let mut request = json!({"command":"child_transfer","context":parent,"source_context":source,
+            "copy":false,"branch":0,"index":0,"expected":{}});
+        assert!(host.transfer_command(&request).is_err());
+        request["expected"] = host.slot_any(&parent).unwrap().raw.clone();
+        host.actions[0].controllers = vec!["Encoder".into()];
+        assert!(host.transfer_command(&request).is_err());
+        request["source_context"] = json!(parent);
+        assert!(host.transfer_command(&request).is_err());
+        assert!(host.slot_any(&source).is_some());
+        assert!(host.slot_any(&parent).unwrap().children[0].is_empty());
     }
     #[test]
     fn copy_nested_step_to_canvas_preserves_bindings_and_resets_parent_flags() {

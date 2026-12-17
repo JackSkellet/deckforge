@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { request, pick } from "./bridge";
 import { IconLibrary } from "./IconLibrary";
+import { IconComposer } from "./IconComposer";
 import { Check, Field, NumberField, SelectField } from "./Fields";
 import {
   appearancePatch,
@@ -53,7 +54,16 @@ export function AppearanceEditor({
   const expected = draft.appearanceExpectedState ?? slot.state;
   const stale = hasAppearanceEdits(draft) && expected !== slot.state;
   const [expanded, setExpanded] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const alive = useRef(false);
+  const latestEdit = useRef(onEdit);
+  useLayoutEffect(() => { latestEdit.current = onEdit; }, [onEdit]);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const [library, setLibrary] = useState<{ choose: (path: string) => void } | null>(null);
+  const [composer, setComposer] = useState<{ key: string; choose: (path: string) => void } | null>(null);
   const [fonts, setFonts] = useState<string[]>([]);
   const [fontError, setFontError] = useState("");
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
@@ -104,6 +114,7 @@ export function AppearanceEditor({
               title: value.title,
               title_parameters: value.title_parameters,
               title_custom: value.title_custom,
+              style_custom: value.style_custom,
               image_custom: value.image_custom,
             },
           }));
@@ -148,6 +159,7 @@ export function AppearanceEditor({
       ? {
           title_parameters: slot.appearance?.title_parameters ?? {},
           title_custom: slot.appearance?.title_custom ?? false,
+          style_custom: slot.appearance?.style_custom ?? false,
           image_custom: slot.appearance?.image_custom ?? false,
           title: slot.title,
         }
@@ -181,6 +193,7 @@ export function AppearanceEditor({
   const colour = params.titleColor ?? "#ffffff";
   return (
     <>
+      {composer && <IconComposer draftKey={composer.key} onChoose={composer.choose} onClose={() => setComposer(null)} />}
       {library && <IconLibrary onChoose={library.choose} onClose={() => setLibrary(null)} />}
       <div className="appearance">
         <div className="appearance-preview">
@@ -273,21 +286,28 @@ export function AppearanceEditor({
         >
           <div className="appearance-icon-actions">
             <button type="button" onClick={() => {
-              const original = base, targetState = state, edit = onEdit;
-              if (original) setLibrary({ choose: (path) => edit(targetState, { image_path: path }, original) });
+              const original = base, targetState = state;
+              if (original) setLibrary({ choose: (path) => latestEdit.current(targetState, { image_path: path }, original) });
             }}>Icon library…</button>
+            <button type="button" onClick={() => {
+              const original = base, targetState = state;
+              if (original) setComposer({ key: `icon-composer:${device}:${slot.context}:${state}`, choose: path => latestEdit.current(targetState, { image_path: path }, original) });
+            }}>Create icon…</button>
             <button
               type="button"
-              onClick={() => {
-                const targetState = state;
-                const original = base;
-                if (!original) return;
-                pick("image")
-                  .then((path) => {
-                    if (path)
-                      onEdit(targetState, { image_path: path }, original);
-                  })
-                  .catch(onError);
+              disabled={picking}
+              onClick={async () => {
+                if (!base || picking) return;
+                setPicking(true);
+                try {
+                  const path = await pick("image");
+                  if (path && alive.current)
+                    latestEdit.current(state, { image_path: path }, base);
+                } catch (error) {
+                  if (alive.current) onError(error);
+                } finally {
+                  if (alive.current) setPicking(false);
+                }
               }}
             >
               Choose icon…
@@ -312,6 +332,9 @@ export function AppearanceEditor({
               Reset title
             </button>
           </div>
+          {slot.raw.LinkedTitle === true && <p className="hint">Title styles are linked. Style edits and reset affect state 1.</p>}
+          <button type="button" disabled={!base?.style_custom && !patch.title_parameters} onClick={() => update({ reset_style: true })}>Reset title style</button>
+          {patch.reset_style && <p className="hint">The inherited title style will be restored on Save.</p>}
           {Object.hasOwn(patch, "image_path") && (
             <p className="appearance-path">Icon draft: {patch.image_path}</p>
           )}
@@ -368,6 +391,12 @@ export function AppearanceEditor({
               }
             />
           </div>
+          {!title.trim() && (
+            <p className="hint">No Title text is set. These font controls style the Title field above. Text drawn inside an icon has separate styling.</p>
+          )}
+          {title.trim() && params.showTitle === false && (
+            <p className="hint">The title is hidden. Turn on Show title to preview font changes.</p>
+          )}
           {fontError && (
             <p className="hint">{fontError} Saved font identities are kept.</p>
           )}

@@ -127,7 +127,7 @@ pub(super) fn label(command: &str) -> Option<&'static str> {
         "remove" => "Remove action",
         "settings" | "settings_patch" | "appearance" => "Edit action",
         "slot_paste" | "child_paste" => "Paste action",
-        "slot_transfer" => "Move or copy action",
+        "slot_transfer" | "child_transfer" => "Move or copy action",
         "slot_import" => "Import action",
         "slot_pin" => "Pin action",
         "slot_pin_exclusions" => "Edit pinned page visibility",
@@ -401,14 +401,15 @@ impl Host {
         let mut failure = None;
         for scope in refresh {
             let result=self.with_scope(&scope,|host| {
-                host.refresh_page()?;
+                let mut refresh = host.refresh_page_impl(false);
                 let current:Vec<_>=host.slots.iter().flat_map(Slot::visible_flatten).cloned().collect();
                 for slot in current {
                     if let Some(old)=old_library.slot(&slot.context) {
                         if slot.settings!=old.settings {
                             host.open_app_holds.remove(&slot.context);
                             if let Some(worker)=&host.system_actions {
-                                worker.submit(&slot.context,crate::system_actions::Plan::CancelDials(HashSet::from([slot.context.clone()])))?;
+                                let cancel = worker.submit(&slot.context,crate::system_actions::Plan::CancelDials(HashSet::from([slot.context.clone()])));
+                                refresh = refresh.and(cancel);
                             }
                             host.emit(&slot,"didReceiveSettings",json!({}));
                             host.notify_inspectors(&slot.context,host.settings_event(&slot,None),None);
@@ -420,12 +421,12 @@ impl Host {
                             if slot.states.get(state as usize)!=old.states.get(state as usize)
                                 || serde_json::to_value(slot.appearances.get(&state))?!=serde_json::to_value(old.appearances.get(&state))? {
                                 let mut edited=slot.clone();edited.state=state;edited.title=appearance::title(&edited,&host.actions);
-                                host.emit(&edited,"titleParametersDidChange",json!({"title":edited.title,"titleParameters":appearance::event_style(&edited,&host.actions),"state":state}));
+                                host.emit(&edited,"titleParametersDidChange",json!({"title":edited.title,"titleParameters":appearance::event_style(&edited,&host.actions,&host.font_preferences),"state":state}));
                             }
                         }
                     }
                 }
-                Ok(())
+                refresh
             });
             if let Err(error) = result {
                 failure.get_or_insert(error);
@@ -583,14 +584,14 @@ fn restore_map<T: Clone + PartialEq>(
         }
     }
 }
-fn set_navigation(library: &mut Library, nav: &device_pool::Navigation) {
+pub(super) fn set_navigation(library: &mut Library, nav: &device_pool::Navigation) {
     library.active_profile = nav.active_profile.clone();
     library.active_page = nav.active_page.clone();
     library.folders = nav.folders.clone();
     library.previous = nav.previous.clone();
     library.bundles = nav.bundles.clone();
 }
-fn repair_navigation(
+pub(super) fn repair_navigation(
     library: &Library,
     record: &device_pool::Record,
     nav: &mut device_pool::Navigation,

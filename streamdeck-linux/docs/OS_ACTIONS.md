@@ -4,6 +4,18 @@ The 14 October 2026 priority is OS integration. Device validation belongs to the
 user. Background/screensaver polish and Windows/macOS-only plugin compatibility
 are deferred. These actions use Deckforge UUIDs, not invented vendor contracts.
 
+## Sync Bluetooth volume
+
+`com.deckforge.system.bluetooth-volume-sync` appears under **System → Sync Bluetooth volume**.
+Drag it onto a key and press it to resend the current default output's volume to
+its Bluetooth headset. The headset must be the default system output and expose
+A2DP absolute-volume control. The action sends BlueZ's `MediaTransport1.Volume`
+property even when the cached volume already matches, without reconnecting or
+acquiring the audio transport. System mute is preserved; hardware volume is
+capped at 100% when the system uses software amplification. Failures appear in
+the existing System action status. It does not choose another connected headset
+when the default output is a speaker or virtual mixer.
+
 ## Clipboard
 
 `com.deckforge.system.clipboard` appears under **System → Clipboard**.
@@ -19,7 +31,7 @@ desktop keyboard portal, optionally followed by Enter. See [TEXT_TYPING.md](TEXT
 for typing permission, cancellation, native evidence and acceptance. The paste path and Clipboard action share the persistent arboard clipboard owner, with Wayland
 data-control and X11 support. A failed write clears the handle for the next retry.
 Clipboard retention after Deckforge exits depends on the desktop clipboard manager.
-Optional full-format restoration after Text remains under development; see
+Optional full-format restoration after Text is available in Preferences; see
 [the reference and capture work](CLIPBOARD_RESTORE.md).
 Shortcut modes require the existing uinput keyboard setup and application focus.
 Text paste uses an interruptible settling deadline, preserving clipboard FIFO while

@@ -42,7 +42,11 @@ impl Host {
             if !status.success() {
                 self.log(format!(
                     "Property inspector failed ({status}): {}",
-                    self.child_log(&format!("webview-{registration}.log"))
+                    self.inspector_logs
+                        .get(&registration)
+                        .and_then(|path| path.file_name()?.to_str())
+                        .map(|name| self.child_log(name))
+                        .unwrap_or_default()
                 ));
             }
             self.close_inspector(&registration);
@@ -105,6 +109,7 @@ impl Host {
             .state_path
             .parent()
             .context("Missing state directory")?;
+        let log_path = directory.join(format!("webview-{}.log", uuid::Uuid::new_v4()));
         let child = spawn_webview(
             &html,
             &plugin.root,
@@ -115,7 +120,9 @@ impl Host {
             Some(&action_info),
             true,
             directory,
+            Some(&log_path),
         )?;
+        self.inspector_logs.insert(registration.clone(), log_path);
         self.close_inspectors(Some(&context));
         if setup {
             self.emit(&slot, "willAppear", json!({}));
@@ -159,7 +166,9 @@ impl Host {
             }
             return;
         }
-        if let Some(inspector) = self.inspectors.remove(registration) {
+        self.inspector_logs.remove(registration);
+        if let Some(mut inspector) = self.inspectors.remove(registration) {
+            retire_child(inspector.child.take(), None, self.process_runtime.as_ref());
             if inspector.sender.is_some()
                 && let Some(slot) = inspector
                     .setup
@@ -315,7 +324,7 @@ impl Host {
         {
             bail!("Inspector device does not match its bound action");
         }
-        let payload = message.get("payload").cloned().unwrap_or(json!({}));
+        let payload = sdk_payload(event, &message)?;
         match event {
             "openUrl" => {
                 crate::external_url::open(payload["url"].as_str().context("Missing link URL")?)?;
@@ -339,12 +348,11 @@ impl Host {
                 if !payload.is_object() {
                     bail!("Settings must be an object");
                 }
-                slot.settings = payload;
                 if setup {
+                    slot.settings = payload;
                     self.inspectors.get_mut(registration).unwrap().setup = Some(slot.clone());
                 } else {
-                    self.store_slot(slot.clone());
-                    self.persist()?;
+                    slot = self.persist_action_settings(slot, payload)?;
                 }
                 self.emit(&slot, "didReceiveSettings", json!({}));
                 self.notify_inspectors(
@@ -364,9 +372,7 @@ impl Host {
                 if !payload.is_object() {
                     bail!("Global settings must be an object");
                 }
-                self.globals
-                    .insert(self.plugins[plugin].id.clone(), payload);
-                self.persist()?;
+                self.persist_global_settings(plugin, payload)?;
                 self.notify_global_settings(plugin, Some(registration), true);
             }
             "sendToPlugin" => {

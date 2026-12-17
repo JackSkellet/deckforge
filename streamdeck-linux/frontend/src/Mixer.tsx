@@ -711,6 +711,7 @@ export function AudioMixer({
 }) {
   const [snapshot, setSnapshot] = useState(incomingSnapshot);
   const latest = useRef(incomingSnapshot);
+  const consumed = useRef(incomingSnapshot);
   const [, redraw] = useState(0);
   const [controlError, setControlError] = useState("");
   const queue = useRef<ReturnType<typeof createMixerControlQueue> | null>(null);
@@ -765,11 +766,14 @@ export function AudioMixer({
       },
       () => redraw((value) => value + 1),
     );
+  const pendingControls = queue.current?.pending ?? 0;
   useEffect(() => {
     void run({ command: "mixer_refresh" });
   }, [run]);
   useEffect(() => {
-    if (!incomingSnapshot || queue.current?.pending) return;
+    if (!incomingSnapshot || incomingSnapshot === consumed.current || pendingControls ||
+      (incomingSnapshot.revision ?? 0) < (latest.current?.revision ?? 0)) return;
+    consumed.current = incomingSnapshot;
     latest.current = incomingSnapshot;
     setSnapshot(incomingSnapshot);
     setDraft((previous) =>
@@ -777,7 +781,7 @@ export function AudioMixer({
         ? previous
         : reconcileMixerDraft(previous, incomingSnapshot.config),
     );
-  }, [incomingSnapshot]);
+  }, [incomingSnapshot, pendingControls]);
   // Closing the panel must not drop already-authored pending controls; the RPC lane drains.
   useEffect(() => {
     if (draft) setFormDraft("audio-mixer", draft);
@@ -848,7 +852,6 @@ export function AudioMixer({
         .map((m) => m.name),
     ),
   ];
-  const pendingControls = queue.current?.pending ?? 0;
   const stale = !sameMixerRouting(draft.base, snapshot.config);
   function control(target: MixerControlTarget, patch: MixerControlPatch) {
     setControlError("");
@@ -966,6 +969,10 @@ export function AudioMixer({
       pendingControls > 0
     )
       return;
+    if ([...draft.config.channels, ...draft.config.mixes].some((item) => !item.name.trim())) {
+      setMessage("Enter a name for every channel and mix before applying routes.");
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
@@ -976,9 +983,10 @@ export function AudioMixer({
           expected: draft.base,
         })
       ) {
+        const saved = latest.current?.config ?? draft.config;
         setDraft({
-          config: clone(draft.config),
-          base: clone(draft.config),
+          config: clone(saved),
+          base: clone(saved),
           dirty: false,
         });
         setMessage(

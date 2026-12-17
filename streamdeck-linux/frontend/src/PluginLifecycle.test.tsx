@@ -35,6 +35,17 @@ afterEach(() => {
   cleanup();
   delete window.deckforge;
 });
+it("shows a pending recovery while keeping Disable and manual Restart available", async () => {
+  const run = vi.fn(async () => true);
+  const user = userEvent.setup();
+  const snapshot = { plugins: [{ id: "a", name: "Alpha", enabled: true,
+    connected: false, status: "retrying", retry_in_seconds: 2 }] } as unknown as Snapshot;
+  render(<Plugins snapshot={snapshot} run={run} onError={vi.fn()} />);
+  expect(screen.getByText("Restarting in 2s")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Restart Alpha" }) as HTMLButtonElement).disabled).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Disable Alpha" }));
+  expect(run).toHaveBeenCalledWith({ command: "plugin_enabled", id: "a", enabled: false, expected_enabled: true });
+});
 it("uses captured enabled state and per-plugin busy controls without disabling other plugin controls", async () => {
   const snapshot = {
     plugins: [

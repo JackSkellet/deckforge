@@ -6,6 +6,7 @@ pub const MAX_BYTES: usize = 8192;
 #[derive(Clone)] // Deliberately no Debug: callbacks can contain authorization codes.
 pub struct DeepLink {
     pub install: Option<uuid::Uuid>,
+    pub install_kind: crate::marketplace::ProductKind,
     pub plugin: String,
     pub message: String,
     pub hidden: bool,
@@ -24,7 +25,7 @@ impl DeepLink {
         );
         let (authority, path) = rest.split_once('/').context("Invalid plugin link route")?;
         ensure!(
-            authority.eq_ignore_ascii_case("plugins"),
+            authority.eq_ignore_ascii_case("plugins") || authority.eq_ignore_ascii_case("icons"),
             "Unsupported plugin link destination"
         );
         if let Some(id) = path.strip_prefix("install/") {
@@ -35,11 +36,20 @@ impl DeepLink {
             );
             return Ok(Self {
                 install: Some(id),
+                install_kind: if authority.eq_ignore_ascii_case("icons") {
+                    crate::marketplace::ProductKind::IconPack
+                } else {
+                    crate::marketplace::ProductKind::Plugin
+                },
                 plugin: String::new(),
                 message: String::new(),
                 hidden: false,
             });
         }
+        ensure!(
+            authority.eq_ignore_ascii_case("plugins"),
+            "Unsupported icon pack link route"
+        );
         let path = path
             .strip_prefix("message/")
             .context("Unsupported plugin link route")?;
@@ -62,6 +72,7 @@ impl DeepLink {
             .is_some_and(|(_, value)| value.eq_ignore_ascii_case("hidden"));
         Ok(Self {
             install: None,
+            install_kind: crate::marketplace::ProductKind::Plugin,
             plugin: plugin.into(),
             message: path[end..].into(),
             hidden,
@@ -90,6 +101,23 @@ mod tests {
             );
         }
         assert!(super::DeepLink::parse("streamdeck://plugins/install/not-a-uuid").is_err());
+    }
+    #[test]
+    fn icon_install_has_its_own_kind_and_cannot_route_plugin_callbacks() {
+        let id = "30bbf05a-ee28-45cd-b3a6-b072d3d56351";
+        let link = DeepLink::parse(&format!("streamdeck://icons/install/{id}")).unwrap();
+        assert_eq!(link.install.unwrap().to_string(), id);
+        assert!(link.install_kind == crate::marketplace::ProductKind::IconPack);
+        assert!(!link.hidden && link.plugin.is_empty() && link.message.is_empty());
+        for value in [
+            format!("streamdeck://icons/install/{id}?url=https://example.invalid"),
+            format!("streamdeck://icons/install/{id}/extra"),
+            format!("streamdeck://icons/install/{id}#fragment"),
+            format!("streamdeck://iconpacks/install/{id}"),
+            "streamdeck://icons/message/com.example?code=secret".into(),
+        ] {
+            assert!(DeepLink::parse(&value).is_err());
+        }
     }
     use super::*;
     #[test]

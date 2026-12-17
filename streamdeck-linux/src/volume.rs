@@ -212,6 +212,21 @@ impl Drop for Worker {
 struct Sink {
     state: State,
     volumes: ChannelVolumes,
+    bluetooth_device: Option<String>,
+}
+
+/// Read the current default output, including its BlueZ identity. Never pick an
+/// arbitrary connected headset when the user is listening through another sink.
+pub(crate) fn bluetooth_target(stop: &AtomicBool) -> Result<(State, String)> {
+    let sink = Connection::new(stop)?.read_target(None, stop)?;
+    let device = sink.bluetooth_device.context(
+        "Select your Bluetooth headset as the default system audio output before syncing",
+    )?;
+    ensure!(
+        device.starts_with("/org/bluez/"),
+        "Invalid Bluetooth device path"
+    );
+    Ok((sink.state, device))
 }
 struct Connection {
     context: Context,
@@ -323,6 +338,9 @@ impl Connection {
                         info.description.as_ref().map(ToString::to_string),
                         info.volume,
                         info.mute,
+                        info.proplist
+                            .get_str("api.bluez5.path")
+                            .or_else(|| info.proplist.get_str("bluez.path")),
                     ));
                 }
                 ListResult::Error => *error.borrow_mut() = true,
@@ -330,7 +348,7 @@ impl Connection {
             });
         self.wait(&mut operation, stop)?;
         ensure!(!*failed.borrow(), "Could not query audio output {name}");
-        let (sink, description, volumes, muted) = value
+        let (sink, description, volumes, muted, bluetooth_device) = value
             .borrow_mut()
             .take()
             .with_context(|| format!("Audio output {name} was not found"))?;
@@ -349,6 +367,7 @@ impl Connection {
                 muted,
             },
             volumes,
+            bluetooth_device,
         })
     }
     fn set_volume(

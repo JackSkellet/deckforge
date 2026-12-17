@@ -1,3 +1,4 @@
+import { GlobalFontSettings } from "./GlobalFontSettings";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { request, pick } from "./bridge";
 import { Field, Check, SelectField } from "./Fields";
@@ -60,6 +61,7 @@ export function Modal({
       <header className="dialog-header">
         <h2 id={titleId}>{title}</h2>
         <button
+          type="button"
           aria-label={`Close ${title}`}
           onClick={onClose}
           disabled={closeDisabled}
@@ -69,6 +71,38 @@ export function Modal({
       </header>
       <div className="dialog-content">{children}</div>
     </dialog>
+  );
+}
+function PluginSection({
+  title,
+  open,
+  onOpen,
+  children,
+  count,
+  status,
+}: {
+  title: string;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+  children: ReactNode;
+  count?: number;
+  status?: string;
+}) {
+  return (
+    <details className="plugin-section" open={open}>
+      <summary
+        aria-label={title}
+        onClick={(event) => {
+          event.preventDefault();
+          onOpen(!open);
+        }}
+      >
+        <span>{title}</span>
+        {count !== undefined && <span className="count">{count}</span>}
+        {status && <span className="plugin-section-status">{status}</span>}
+      </summary>
+      <div className="plugin-section-content">{children}</div>
+    </details>
   );
 }
 export function Plugins({
@@ -158,9 +192,16 @@ export function Plugins({
   const [reference, setReference] = useState(
     saved.reference ?? snapshot.reference_app ?? "",
   );
+  const [sections, setSections] = useState(() => ({
+    installed: saved.sections?.installed !== false,
+    install: saved.sections?.install === true,
+    reference: saved.sections?.reference === true,
+  }));
+  const openSection = (key: keyof typeof sections, open: boolean) =>
+    setSections((previous) => ({ ...previous, [key]: open }));
   useEffect(
-    () => setFormDraft("plugins", { path, reference }),
-    [path, reference],
+    () => setFormDraft("plugins", { path, reference, sections }),
+    [path, reference, sections],
   );
   const [busy, setBusy] = useState(false);
   const browse = async (kind: string) => {
@@ -172,11 +213,7 @@ export function Plugins({
     }
   };
   return (
-    <>
-      <p className="hint">
-        Install a Stream Deck package or a plugin folder. Actions appear in the
-        library when the plugin loads.
-      </p>
+    <div className="plugins-panel">
       {error && (
         <p className="error" role="alert">
           {error}
@@ -187,245 +224,282 @@ export function Plugins({
           Application monitoring: {snapshot.application_monitor.error}
         </p>
       )}
-      <BundledPlugins
-        installed={snapshot.plugins.map((plugin) => plugin.id)}
-        run={run}
-      />
-      <div className="plugin-install">
-        <Field label="Plugin package or folder">
-          <input
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder="/path/to/plugin.streamDeckPlugin"
-          />
-        </Field>
-        <div className="row">
-          <button onClick={() => browse("plugin")}>Choose package…</button>
-          <button onClick={() => browse("directory")}>Choose folder…</button>
-          <button
-            className="primary"
-            disabled={!path.trim() || busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                if (await run({ command: "install_plugin", path: path.trim() }))
-                  setPath("");
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? "Installing…" : "Install plugin"}
-          </button>
-        </div>
-      </div>
-      <div className="plugin-list">
-        {snapshot.plugins.map((p) => (
-          <article className="plugin-row" key={p.id}>
-            <div className="plugin-heading">
-              <div>
-                <h3>{p.name}</h3>
-                <small>
-                  {p.version ? `v${p.version} · ` : ""}
-                  {p.id}
-                </small>
-              </div>
-              <span
-                title="Connection between this plugin and Deckforge. External services have their own connection status."
-                className={
-                  "status " + (p.enabled !== false && p.connected ? "good" : "")
-                }
-              >
-                {p.enabled === false
-                  ? "Disabled"
-                  : p.connected
-                    ? "Connected"
-                    : p.status}
-              </span>
-              <button
-                type="button"
-                disabled={!!pluginBusy[p.id]}
-                aria-label={`${p.enabled === false ? "Enable" : "Disable"} ${p.name}`}
-                onClick={() =>
-                  void pluginCommand(
-                    p.id,
-                    p.enabled === false ? "enable" : "disable",
-                    p.enabled !== false,
-                  )
-                }
-              >
-                {pluginBusy[p.id] === "enable"
-                  ? "Enabling…"
-                  : pluginBusy[p.id] === "disable"
-                    ? "Disabling…"
-                    : p.enabled === false
-                      ? "Enable"
-                      : "Disable"}
-              </button>
-              <button
-                type="button"
-                disabled={p.enabled === false || !!pluginBusy[p.id]}
-                aria-label={`Restart ${p.name}`}
-                onClick={() =>
-                  void pluginCommand(p.id, "restart", p.enabled !== false)
-                }
-              >
-                {pluginBusy[p.id] === "restart" ? "Restarting…" : "Restart"}
-              </button>
-              <button
-                type="button"
-                className="danger quiet"
-                aria-label={`Remove ${p.name}`}
-                disabled={
-                  !!pluginBusy[p.id] ||
-                  typeof p.path !== "string" ||
-                  !["archive", "detach", "missing"].includes(p.removal_mode)
-                }
-                title={
-                  p.removal_reason ||
-                  (!["archive", "detach", "missing"].includes(p.removal_mode)
-                    ? "Removal is unavailable in this host."
-                    : undefined)
-                }
-                onClick={() =>
-                  setRemoval({
-                    id: p.id,
-                    name: p.name,
-                    path: p.path,
-                    enabled: p.enabled !== false,
-                    mode: p.removal_mode,
-                    reason: p.removal_reason,
-                  })
-                }
-              >
-                {pluginBusy[p.id] === "remove" ? "Removing…" : "Remove"}
-              </button>
-            </div>
-            {removal && removal.id === p.id && (
-              <section
-                className="plugin-removal"
-                aria-label={`Remove ${removal.name} confirmation`}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape" && !pluginBusy[p.id]) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setRemoval(null);
-                  }
-                }}
-              >
-                <h4>Remove {removal.name}?</h4>
-                <code>{removal.path}</code>
-                <p>
-                  {removal.mode === "archive"
-                    ? "The managed plugin folder will be moved to a private removed-plugins backup."
-                    : removal.mode === "detach"
-                      ? "The external plugin folder will be left untouched. Deckforge will stop loading it."
-                      : "The unavailable plugin entry will be removed from Deckforge."}
-                </p>
-                <p className="hint">
-                  Profile assignments, action settings, and private plugin data
-                  are retained. Assigned controls will be unavailable until you
-                  reinstall the plugin.
-                </p>
-                {removal.reason && <p className="hint">{removal.reason}</p>}
-                {removal.error && (
-                  <p className="error" role="alert">
-                    {removal.error}
-                  </p>
-                )}
-                <div className="row">
-                  <button
-                    type="button"
-                    className="danger"
-                    disabled={!!pluginBusy[p.id]}
-                    aria-label={`Confirm removal of ${removal.name}`}
-                    onClick={() => void removePlugin()}
-                  >
-                    {pluginBusy[p.id] === "remove"
-                      ? "Removing…"
-                      : "Remove plugin"}
-                  </button>
-                  <button
-                    type="button"
-                    autoFocus
-                    disabled={!!pluginBusy[p.id]}
-                    onClick={() => setRemoval(null)}
-                  >
-                    Cancel
-                  </button>
+      <PluginSection
+        title="Installed plugins"
+        count={snapshot.plugins.length}
+        status={
+          removal
+            ? "Review removal"
+            : Object.values(pluginBusy).some(Boolean)
+              ? "Working…"
+              : undefined
+        }
+        open={sections.installed}
+        onOpen={(open) => openSection("installed", open)}
+      >
+        <div className="plugin-list">
+          {snapshot.plugins.map((p) => (
+            <article className="plugin-row" key={p.id}>
+              <div className="plugin-heading">
+                <div>
+                  <h3>{p.name}</h3>
+                  <small>
+                    {p.version ? `v${p.version} · ` : ""}
+                    {p.id}
+                  </small>
                 </div>
-              </section>
-            )}
-            <PluginSetup plugin={p} run={run} busy={!!pluginBusy[p.id]} />
-            <PluginUpdate
-              plugin={p}
-              actions={snapshot.actions ?? []}
-              busy={!!pluginBusy[p.id]}
-              onBusy={(busy) =>
-                setPluginBusy((previous) => ({
-                  ...previous,
-                  [p.id]: busy ? "update" : undefined,
-                }))
-              }
-              run={run}
-            />
-            {p.error && (
-              <p role="status" className="error">
-                {p.error}
-              </p>
-            )}
-            {Array.isArray(p.applications) && p.applications.length > 0 && (
-              <PluginApplications
-                id={p.id}
-                applications={p.applications}
-                mappings={p.application_mappings ?? {}}
+                <span
+                  title="Connection between this plugin and Deckforge. External services have their own connection status."
+                  className={
+                    "status " +
+                    (p.enabled !== false && p.connected ? "good" : "")
+                  }
+                >
+                  {p.enabled === false
+                    ? "Disabled"
+                    : p.connected
+                      ? "Connected"
+                      : p.status === "retrying"
+                        ? `Restarting in ${p.retry_in_seconds ?? 0}s`
+                        : p.status}
+                </span>
+                <button
+                  type="button"
+                  disabled={!!pluginBusy[p.id]}
+                  aria-label={`${p.enabled === false ? "Enable" : "Disable"} ${p.name}`}
+                  onClick={() =>
+                    void pluginCommand(
+                      p.id,
+                      p.enabled === false ? "enable" : "disable",
+                      p.enabled !== false,
+                    )
+                  }
+                >
+                  {pluginBusy[p.id] === "enable"
+                    ? "Enabling…"
+                    : pluginBusy[p.id] === "disable"
+                      ? "Disabling…"
+                      : p.enabled === false
+                        ? "Enable"
+                        : "Disable"}
+                </button>
+                <button
+                  type="button"
+                  disabled={p.enabled === false || !!pluginBusy[p.id]}
+                  aria-label={`Restart ${p.name}`}
+                  onClick={() =>
+                    void pluginCommand(p.id, "restart", p.enabled !== false)
+                  }
+                >
+                  {pluginBusy[p.id] === "restart" ? "Restarting…" : "Restart"}
+                </button>
+                <button
+                  type="button"
+                  className="danger quiet"
+                  aria-label={`Remove ${p.name}`}
+                  disabled={
+                    !!pluginBusy[p.id] ||
+                    typeof p.path !== "string" ||
+                    !["archive", "detach", "missing"].includes(p.removal_mode)
+                  }
+                  title={
+                    p.removal_reason ||
+                    (!["archive", "detach", "missing"].includes(p.removal_mode)
+                      ? "Removal is unavailable in this host."
+                      : undefined)
+                  }
+                  onClick={() =>
+                    setRemoval({
+                      id: p.id,
+                      name: p.name,
+                      path: p.path,
+                      enabled: p.enabled !== false,
+                      mode: p.removal_mode,
+                      reason: p.removal_reason,
+                    })
+                  }
+                >
+                  {pluginBusy[p.id] === "remove" ? "Removing…" : "Remove"}
+                </button>
+              </div>
+              {removal && removal.id === p.id && (
+                <section
+                  className="plugin-removal"
+                  aria-label={`Remove ${removal.name} confirmation`}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && !pluginBusy[p.id]) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setRemoval(null);
+                    }
+                  }}
+                >
+                  <h4>Remove {removal.name}?</h4>
+                  <code>{removal.path}</code>
+                  <p>
+                    {removal.mode === "archive"
+                      ? "The managed plugin folder will be moved to a private removed-plugins backup."
+                      : removal.mode === "detach"
+                        ? "The external plugin folder will be left untouched. Deckforge will stop loading it."
+                        : "The unavailable plugin entry will be removed from Deckforge."}
+                  </p>
+                  <p className="hint">
+                    Profile assignments, action settings, and private plugin
+                    data are retained. Assigned controls will be unavailable
+                    until you reinstall the plugin.
+                  </p>
+                  {removal.reason && <p className="hint">{removal.reason}</p>}
+                  {removal.error && (
+                    <p className="error" role="alert">
+                      {removal.error}
+                    </p>
+                  )}
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={!!pluginBusy[p.id]}
+                      aria-label={`Confirm removal of ${removal.name}`}
+                      onClick={() => void removePlugin()}
+                    >
+                      {pluginBusy[p.id] === "remove"
+                        ? "Removing…"
+                        : "Remove plugin"}
+                    </button>
+                    <button
+                      type="button"
+                      autoFocus
+                      disabled={!!pluginBusy[p.id]}
+                      onClick={() => setRemoval(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </section>
+              )}
+              <PluginSetup plugin={p} run={run} busy={!!pluginBusy[p.id]} />
+              <PluginUpdate
+                plugin={p}
+                actions={snapshot.actions ?? []}
+                busy={!!pluginBusy[p.id]}
+                onBusy={(busy) =>
+                  setPluginBusy((previous) =>
+                    previous[p.id] && previous[p.id] !== "update" ? previous : {
+                      ...previous,
+                      [p.id]: busy ? "update" : undefined,
+                    })
+                }
                 run={run}
               />
-            )}
-            <details>
-              <summary>Runtime details</summary>
-              {p.localization_warning && (
-                <p className="warning" role="status">
-                  Localization: {p.localization_warning}
+              {p.error && (
+                <p role="status" className="error">
+                  {p.error}
                 </p>
               )}
-              <dl>
-                {[
-                  ["Plugin folder", p.path],
-                  ["Executable", p.entry_path],
-                  ["Runtime", p.runtime_path],
-                  ["Log", p.log_path],
-                ]
-                  .filter(([, v]) => v)
-                  .map(([name, value]) => (
-                    <div key={name}>
-                      <dt>{name}</dt>
-                      <dd>{value}</dd>
-                    </div>
-                  ))}
-              </dl>
-            </details>
-          </article>
-        ))}
-        {snapshot.plugins.length === 0 && (
-          <div className="empty">
-            <h3>No plugins installed</h3>
-            <p>
-              Choose a package above. Built-in actions are ready in the action
-              library.
-            </p>
+              {Array.isArray(p.applications) && p.applications.length > 0 && (
+                <PluginApplications
+                  id={p.id}
+                  applications={p.applications}
+                  mappings={p.application_mappings ?? {}}
+                  run={run}
+                />
+              )}
+              <details>
+                <summary>Runtime details</summary>
+                {p.localization_warning && (
+                  <p className="warning" role="status">
+                    Localization: {p.localization_warning}
+                  </p>
+                )}
+                <dl>
+                  {[
+                    ["Plugin folder", p.path],
+                    ["Executable", p.entry_path],
+                    ["Runtime", p.runtime_path],
+                    ["Log", p.log_path],
+                  ]
+                    .filter(([, v]) => v)
+                    .map(([name, value]) => (
+                      <div key={name}>
+                        <dt>{name}</dt>
+                        <dd>{value}</dd>
+                      </div>
+                    ))}
+                </dl>
+              </details>
+            </article>
+          ))}
+          {snapshot.plugins.length === 0 && (
+            <div className="empty">
+              <h3>No plugins installed</h3>
+              <p>
+                Open Install plugins below to choose a package or folder.
+                Built-in actions are ready in the action library.
+              </p>
+            </div>
+          )}
+        </div>
+      </PluginSection>
+      <PluginSection
+        title="Install plugins"
+        open={sections.install}
+        onOpen={(open) => openSection("install", open)}
+      >
+        <p className="hint">
+          Install a Stream Deck package or a plugin folder. Actions appear in
+          the library when the plugin loads.
+        </p>
+        <BundledPlugins
+          installed={snapshot.plugins.map((plugin) => plugin.id)}
+          run={run}
+        />
+        <div className="plugin-install">
+          <Field label="Plugin package or folder">
+            <input
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="/path/to/plugin.streamDeckPlugin"
+            />
+          </Field>
+          <div className="row">
+            <button onClick={() => browse("plugin")}>Choose package…</button>
+            <button onClick={() => browse("directory")}>Choose folder…</button>
+            <button
+              className="primary"
+              disabled={!path.trim() || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  if (
+                    await run({ command: "install_plugin", path: path.trim() })
+                  )
+                    setPath("");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {busy ? "Installing…" : "Install plugin"}
+            </button>
           </div>
-        )}
-      </div>
-      <ReferenceInstaller
-        configuredPath={snapshot.reference_app}
-        reference={reference}
-        onReferenceChange={setReference}
-        run={run}
-      />
-    </>
+        </div>
+      </PluginSection>
+      <PluginSection
+        title="Protected packages"
+        open={sections.reference}
+        onOpen={(open) => openSection("reference", open)}
+      >
+        <ReferenceInstaller
+          configuredPath={snapshot.reference_app}
+          reference={reference}
+          onReferenceChange={setReference}
+          run={run}
+        />{" "}
+      </PluginSection>
+    </div>
   );
 }
+
 export function Preferences({
   snapshot,
   run,
@@ -447,6 +521,7 @@ export function Preferences({
     enabled: boolean;
     this_session: boolean;
   } | null>(null);
+  const [startupBusy, setStartupBusy] = useState(false);
   const prefs = snapshot.screensaver?.preferences ?? {};
   const [minutes, setMinutes] = useState(
     saved.minutes ?? prefs.after_minutes ?? 0,
@@ -468,6 +543,7 @@ export function Preferences({
         {[
           "Device",
           "Startup & about",
+          ...(snapshot.font_preferences ? ["Style"] : []),
           ...(snapshot.marketplace ? ["Marketplace"] : []),
           ...(snapshot.device_capabilities?.sleep === false ||
           snapshot.screensaver?.supported === false
@@ -486,6 +562,7 @@ export function Preferences({
       {tab === "Marketplace" && snapshot.marketplace && (
         <Marketplace state={snapshot.marketplace} />
       )}
+      {tab === "Style" && snapshot.font_preferences && <GlobalFontSettings value={snapshot.font_preferences} run={run} onError={onError} />}
       {tab === "Device" && (
         <section className="preference-section">
           <h3>{deviceName(snapshot)}</h3>
@@ -555,15 +632,39 @@ export function Preferences({
             <Check
               label="Start Deckforge in the background at login"
               checked={startup.enabled && startup.this_session}
-              onChange={(enabled) =>
-                request("startup_set", { enabled })
-                  .then(setStartup)
-                  .catch(onError)
-              }
+              disabled={startupBusy}
+              onChange={async (enabled) => {
+                if (startupBusy) return;
+                setStartupBusy(true);
+                try {
+                  setStartup(await request("startup_set", { enabled }));
+                } catch (error) {
+                  onError(error);
+                } finally {
+                  setStartupBusy(false);
+                }
+              }}
             />
           ) : (
             <p>Reading startup preference…</p>
           )}
+          <hr />
+          <h3>Text paste</h3>
+          <Check
+            label="Restore clipboard after Text actions"
+            checked={snapshot.clipboard_restore?.enabled ?? false}
+            onChange={(enabled) => run({ command: "clipboard_restore", settings: { ...(snapshot.clipboard_restore ?? { delay_ms: 250 }), enabled }, baseline: snapshot.clipboard_restore ?? { enabled: false, delay_ms: 250 } })}
+          />
+          <Field label="Clipboard restore delay (ms)">
+            <input type="number" min="0" max="10000" key={snapshot.clipboard_restore?.delay_ms ?? 250}
+              defaultValue={snapshot.clipboard_restore?.delay_ms ?? 250}
+              onBlur={(event) => {
+                const value = event.currentTarget.valueAsNumber;
+                if (Number.isInteger(value) && value >= 0 && value <= 10000 && value !== (snapshot.clipboard_restore?.delay_ms ?? 250))
+                  run({ command: "clipboard_restore", settings: { enabled: snapshot.clipboard_restore?.enabled ?? false, delay_ms: value }, baseline: snapshot.clipboard_restore ?? { enabled: false, delay_ms: 250 } });
+              }} />
+          </Field>
+          <p className="hint">Preserves text, images, files and other formats. A newer copy from another app is kept. Applies to Text paste on all devices; typing mode does not use the clipboard.</p>
           <hr />
           <h3>Action feedback</h3>
           <Check

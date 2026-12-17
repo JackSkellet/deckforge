@@ -231,7 +231,28 @@ fn completed(path: &Path, record: &Record) -> Result<bool> {
         }
     }
 }
+const RETAIN_ARCHIVES: usize = 64;
+
+fn prune_archives(destination: &Path) -> Result<()> {
+    let archives = read_archives(destination, &mut Vec::new(), usize::MAX)?;
+    for archive in archives.iter().skip(RETAIN_ARCHIVES) {
+        let path = transaction(destination, &archive.token)?;
+        if completed(&path, &read_record(&path)?)? {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn archives(destination: &Path, errors: &mut Vec<String>) -> Result<Vec<Archive>> {
+    read_archives(destination, errors, 4096)
+}
+
+fn read_archives(
+    destination: &Path,
+    errors: &mut Vec<String>,
+    limit: usize,
+) -> Result<Vec<Archive>> {
     let mut result = Vec::new();
     let mut count = 0;
     for entry in fs::read_dir(destination)? {
@@ -241,7 +262,7 @@ pub(super) fn archives(destination: &Path, errors: &mut Vec<String>) -> Result<V
             continue;
         }
         count += 1;
-        ensure!(count <= 4096, "Too many icon pack recovery records");
+        ensure!(count <= limit, "Too many icon pack recovery records");
         let inspected = (|| -> Result<Option<Archive>> {
             let path = transaction(destination, &token)?;
             if !path.join(RECORD).try_exists()? {
@@ -281,6 +302,9 @@ pub fn remove(
     checked(&target, revision, reference)?;
     crate::package::rename_without_replacing(&target, &root(stage.path(), id)?)?;
     let retained = stage.keep();
+    if let Err(error) = prune_archives(destination) {
+        eprintln!("Could not prune icon pack archives: {error:#}");
+    }
     let _ = fs::File::open(destination).and_then(|f| f.sync_all());
     Ok(archive_info(
         retained.file_name().unwrap().to_string_lossy().into_owned(),
@@ -304,12 +328,19 @@ fn review_locked(
         staged.pack.id == id,
         "Replacement pack ID does not match the selected pack"
     );
+    staged_review(source, &staged, current.as_ref())
+}
+pub(super) fn staged_review(
+    source: &Path,
+    staged: &Staged,
+    current: Option<&Pack>,
+) -> Result<Review> {
     Ok(Review {
-        id: id.into(),
+        id: staged.pack.id.clone(),
         source: source.canonicalize()?,
-        expected_revision: current.as_ref().map(|p| p.revision.clone()),
+        expected_revision: current.map(|p| p.revision.clone()),
         candidate_digest: digest(&staged.root)?,
-        current: current.as_ref().map(Summary::from),
+        current: current.map(Summary::from),
         replacement: Summary::from(&staged.pack),
     })
 }
@@ -375,6 +406,9 @@ pub fn apply(destination: &Path, review: &Review, reference: Option<&Path>) -> R
         let _ = staged.stage.keep();
         let _ = parent.sync_all();
         let _ = stage_dir.sync_all();
+        if let Err(error) = prune_archives(destination) {
+            eprintln!("Could not prune icon pack archives: {error:#}");
+        }
     } else {
         crate::package::rename_without_replacing(&staged.root, &target)?;
     }
@@ -426,6 +460,49 @@ mod tests {
         m["canhide"] = json!(can_hide.to_string());
         fs::write(root.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
     }
+    #[test]
+    fn archive_pruning_keeps_latest_committed_packs_and_ignores_incomplete_records() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = tempfile::tempdir().unwrap();
+        let id = "test.pack";
+        for index in 0..(RETAIN_ARCHIVES + 2) {
+            let token = format!(".deckforge-icons-{index:03}");
+            let path = dir.path().join(token);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            let pack = root(&path, id).unwrap();
+            fs::create_dir(&pack).unwrap();
+            let metadata = fs::metadata(pack).unwrap();
+            write_record(
+                &path,
+                &Record {
+                    format: 1,
+                    id: id.into(),
+                    name: "Test".into(),
+                    version: "1".into(),
+                    icons: 0,
+                    kind: "remove".into(),
+                    digest: String::new(),
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                    candidate: None,
+                    created: index as u64,
+                    created_ns: 0,
+                },
+            )
+            .unwrap();
+        }
+        let incomplete = dir.path().join(".deckforge-icons-incomplete");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&incomplete)
+            .unwrap();
+        prune_archives(dir.path()).unwrap();
+        let records = archives(dir.path(), &mut Vec::new()).unwrap();
+        assert_eq!(records.len(), RETAIN_ARCHIVES);
+        assert_eq!(records.last().unwrap().token, ".deckforge-icons-002");
+        assert!(incomplete.exists());
+    }
+
     #[test]
     fn hidden_preferences_persist_with_pinned_rules_and_stale_checks() {
         let dir = tempfile::tempdir().unwrap();

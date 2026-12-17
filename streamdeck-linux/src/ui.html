@@ -10,7 +10,8 @@
 <p class="hint">Select a control to edit it. Use Test press or the dial arrows to test its plugin. Physical controls send the same events.</p>
 <details><summary>Activity</summary><pre id="log"></pre></details><footer>Independent Linux implementation · Early compatibility build · Built-in and custom dial layouts</footer>
 <script>
-const token='__TOKEN__';let data=null,selected={controller:'Keypad',index:0},lastContext=null,settingsDirty=false;
+const token=sessionStorage.getItem('deckforge-token') || prompt('Enter the token from diagnostics.token in your Deckforge state directory') || '';
+if(token)sessionStorage.setItem('deckforge-token', token);let data=null,selected={controller:'Keypad',index:0},lastContext=null,settingsDirty=false;
 const $=id=>document.getElementById(id);
 async function command(body){$('error').textContent='';try{const response=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Deckforge-Token':token},body:JSON.stringify(body)});const result=await response.json();if(!response.ok)throw Error(result.error||'Request failed');await refresh();return true;}catch(e){$('error').textContent=e.message;return false;}}
 function current(){return data?.slots.find(s=>s.controller===selected.controller&&s.index===selected.index);}
@@ -23,7 +24,7 @@ const context=s?.context||`${selected.controller}-${selected.index}`;if(lastCont
 if(!settingsDirty&&document.activeElement!==$('settings')&&s)$('settings').value=JSON.stringify(s.settings,null,2);
 $('status').textContent=`${data.simulate?'Simulation':data.connected?'USB connected':'USB disconnected'} · ${data.device} · ${data.firmware}`;
 $('plugins').replaceChildren(...data.plugins.map(p=>{const li=document.createElement('li');li.textContent=`${p.connected?'Connected':'Disconnected'} · ${p.name}`;return li;}));$('log').textContent=data.logs.join('\n');}
-async function refresh(){try{const r=await fetch('/api/state');if(!r.ok)throw Error('Host unavailable');data=await r.json();paint();}catch(e){$('status').textContent='Disconnected';$('error').textContent=e.message;}}
+async function refresh(){try{const r=await fetch('/api/state',{headers:{'X-Deckforge-Token':token}});if(r.status===403){sessionStorage.removeItem('deckforge-token');throw Error('Invalid diagnostics token. Reload this page to enter the current token.');}if(!r.ok)throw Error('Host unavailable');data=await r.json();paint();}catch(e){$('status').textContent='Disconnected';$('error').textContent=e.message;}}
 $('assign').onclick=()=>command({command:'assign',...selected,uuid:$('action').value});
 $('settings').oninput=()=>{settingsDirty=true;};
 $('save').onclick=async()=>{try{const s=current();if(!s)throw Error('Assign an action first');if(await command({command:'settings',context:s.context,settings:JSON.parse($('settings').value)})){settingsDirty=false;await refresh();}}catch(e){$('error').textContent=e.message;}};

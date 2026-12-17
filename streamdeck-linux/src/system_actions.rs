@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -32,6 +32,7 @@ pub fn supported(uuid: &str) -> bool {
     matches!(
         uuid,
         WEBSITE
+            | crate::bluetooth_volume::UUID
             | crate::system_clipboard::UUID
             | crate::system_command::UUID
             | crate::system_app::UUID
@@ -49,6 +50,11 @@ pub fn supported(uuid: &str) -> bool {
 }
 pub fn definitions() -> Vec<(&'static str, &'static str, Value)> {
     vec![
+        (
+            crate::bluetooth_volume::UUID,
+            "Sync Bluetooth volume",
+            json!({}),
+        ),
         (
             crate::system_clipboard::UUID,
             "Clipboard",
@@ -114,6 +120,7 @@ pub fn defaults(uuid: &str) -> Value {
 }
 #[derive(Debug, PartialEq)]
 pub enum Plan {
+    BluetoothVolumeSync,
     PrepareTyping,
     Type {
         text: String,
@@ -155,6 +162,19 @@ pub enum Plan {
 impl Plan {
     fn prepares_keyboard(&self) -> bool {
         matches!(self, Self::PrepareKeyboard)
+    }
+    fn conflicts_with_typing(&self) -> bool {
+        matches!(
+            self,
+            Self::PrepareKeyboard
+                | Self::PrepareTyping
+                | Self::Type { .. }
+                | Self::Paste { .. }
+                | Self::Press(_)
+                | Self::Chord(_)
+                | Self::Repeat(_, _)
+                | Self::Dial { .. }
+        )
     }
 }
 
@@ -230,6 +250,7 @@ fn website_url(value: &str) -> Result<url::Url> {
 }
 pub fn plan(uuid: &str, settings: &Value) -> Result<Plan> {
     match uuid {
+        crate::bluetooth_volume::UUID => Ok(Plan::BluetoothVolumeSync),
         crate::system_clipboard::UUID => crate::system_clipboard::plan(settings),
         crate::system_command::UUID => Ok(Plan::Command(crate::system_command::Config::parse(
             settings,
@@ -474,6 +495,13 @@ pub fn input_plan_state(
 struct Job {
     context: String,
     plan: Plan,
+    restore: crate::system_clipboard::restore::Preferences,
+    input_epoch: u64,
+}
+impl Job {
+    fn lost_release(&self, epoch: u64) -> bool {
+        self.input_epoch != epoch && matches!(self.plan, Plan::Press(_) | Plan::Dial { .. })
+    }
 }
 fn emit_dial_events(
     events: Vec<crate::system_dial::Event>,
@@ -499,6 +527,8 @@ struct PendingPaste {
     context: String,
     enter: bool,
     due: Instant,
+    preparing: Option<(mpsc::Receiver<Result<()>>, crate::system_keyboard::Chord)>,
+    restore_delay: Option<u64>,
 }
 pub struct Report {
     pub context: String,
@@ -507,14 +537,130 @@ pub struct Report {
     pub prepared_keyboard: bool,
 }
 pub struct Worker {
+    pub clipboard_preferences: crate::system_clipboard::restore::Preferences,
     pub typing_status: crate::system_typing::Shared,
     pub command_results: crate::system_command::capture::Records,
     sender: mpsc::SyncSender<Job>,
     reports: mpsc::Receiver<Report>,
     stop: Arc<AtomicBool>,
     keyboard_ready: Arc<AtomicBool>,
+    input_epoch: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
 }
+pub(crate) async fn wait_for_stop(stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn is_local_redirect_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_loopback() || ip.is_link_local() || ip.is_private() || ip.is_unspecified()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                ip.is_loopback() || ip.is_link_local() || ip.is_private() || ip.is_unspecified()
+            } else {
+                ip.is_loopback()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unique_local()
+                    || ip.is_unspecified()
+            }
+        }
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+fn validate_redirect(next: &url::Url, previous: &[url::Url]) -> Result<()> {
+    ensure!(previous.len() <= 5, "Too many redirects");
+    ensure!(
+        matches!(next.scheme(), "http" | "https"),
+        "Unsupported redirect scheme"
+    );
+    if let Some(last) = previous.last() {
+        ensure!(
+            last.scheme() != "https" || next.scheme() == "https",
+            "HTTPS redirect to an insecure scheme"
+        );
+    }
+    ensure!(
+        !is_local_redirect_host(next) || previous.iter().all(is_local_redirect_host),
+        "Redirect from a public URL to a local address"
+    );
+    Ok(())
+}
+
+fn background_get(url: String, stop: &AtomicBool) -> Result<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = wait_for_stop(stop) => bail!("Background request cancelled"),
+            result = async {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(5))
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        match validate_redirect(attempt.url(), attempt.previous()) {
+                            Ok(()) => attempt.follow(),
+                            Err(error) => attempt.error(error),
+                        }
+                    }))
+                    .build()?;
+                let response = client.get(url).send().await
+                    .map_err(|e| e.without_url())?
+                    .error_for_status()
+                    .map_err(|e| e.without_url())?;
+                Ok(format!("Background request returned {}", response.status()))
+            } => result,
+        }
+    });
+    // The request future is gone. A blocking system DNS lookup may still finish
+    // on Tokio's blocking pool, so do not join it on the input shutdown path.
+    runtime.shutdown_background();
+    result
+}
+
+fn send_paste_shortcut(
+    clipboard: Result<()>,
+    stopped: &AtomicBool,
+    keyboard: Option<&mut crate::system_keyboard::Keyboard>,
+    shortcut: &crate::system_keyboard::Chord,
+) -> Result<()> {
+    clipboard?;
+    ensure!(!stopped.load(Ordering::Acquire), "Text action cancelled");
+    keyboard
+        .context("Paste keyboard unavailable")?
+        .send_chord(shortcut)
+}
+
+// The device closes itself on input I/O failure. Clipboard errors, layout
+// lookup errors, and cancellation all leave a healthy device open.
+fn clear_failed_keyboard(
+    keyboard: &mut Option<crate::system_keyboard::Keyboard>,
+    ready: &AtomicBool,
+    holds: &mut HashMap<String, u64>,
+    dial_holds: &mut HashMap<String, u64>,
+    dials: &mut crate::system_dial::Dials,
+) -> bool {
+    if keyboard.as_ref().is_none_or(|keyboard| keyboard.is_open()) {
+        return false;
+    }
+    ready.store(false, Ordering::Release);
+    holds.clear();
+    dial_holds.clear();
+    dials.clear();
+    *keyboard = None;
+    true
+}
+
 impl Worker {
     pub fn new() -> Self {
         Self::start(None)
@@ -530,6 +676,8 @@ impl Worker {
         let records = command_results.clone();
         let typing_status = crate::system_typing::Shared::default();
         let typing_state = typing_status.clone();
+        let input_epoch = Arc::new(AtomicU64::new(0));
+        let overflow = input_epoch.clone();
         let thread = thread::spawn(move || {
             if let Some(active) = keyboard.as_mut() {
                 active.bind_cancellation(stopped.clone());
@@ -545,9 +693,97 @@ impl Worker {
             let mut children: Vec<(String, Child)> = Vec::new();
             let mut applications: Option<crate::system_app::Worker> = None;
             let mut paste: Option<PendingPaste> = None;
+            let mut restoring: Option<crate::system_clipboard::restore::Worker> = None;
             let mut deferred: VecDeque<Job> = VecDeque::new();
+            let mut epoch = 0;
+            let mut received_during_overflow = None;
             while !stopped.load(Ordering::Acquire) {
-                if paste.as_ref().is_some_and(|p| Instant::now() >= p.due) {
+                let current = overflow.load(Ordering::Acquire);
+                if epoch != current {
+                    epoch = current;
+                    // A release may have arrived just as typing ended. Clear live
+                    // holds and discard presses queued before that release.
+                    if let Some(active) = &mut keyboard
+                        && let Err(error) = active.release_all()
+                    {
+                        let _ = report_tx.send(Report {
+                            context: String::new(),
+                            result: Err(error),
+                            prepared_keyboard: false,
+                        });
+                    }
+                    deferred.retain(|job| {
+                        if !job.lost_release(epoch) {
+                            return true;
+                        }
+                        let _ = report_tx.send(Report {
+                            context: job.context.clone(),
+                            result: Err(anyhow::anyhow!(
+                                "Queued shortcut cancelled after input queue overflow"
+                            )),
+                            prepared_keyboard: false,
+                        });
+                        false
+                    });
+                    holds.clear();
+                    dial_holds.clear();
+                    dials.clear();
+                    clear_failed_keyboard(
+                        &mut keyboard,
+                        &ready,
+                        &mut holds,
+                        &mut dial_holds,
+                        &mut dials,
+                    );
+                }
+                if let Some(worker) = &restoring {
+                    for error in worker.errors() {
+                        let _ = report_tx.send(Report {
+                            context: String::new(),
+                            result: Err(anyhow::anyhow!(error)),
+                            prepared_keyboard: false,
+                        });
+                    }
+                }
+                if let Some(pending) = &mut paste
+                    && let Some((reply, shortcut)) = &pending.preparing
+                {
+                    let response = match reply.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Some(Err(anyhow::anyhow!("Clipboard worker stopped")))
+                        }
+                        Err(mpsc::TryRecvError::Empty) => None,
+                    };
+                    if let Some(result) = response {
+                        let result =
+                            send_paste_shortcut(result, &stopped, keyboard.as_mut(), shortcut);
+                        clear_failed_keyboard(
+                            &mut keyboard,
+                            &ready,
+                            &mut holds,
+                            &mut dial_holds,
+                            &mut dials,
+                        );
+                        pending.preparing = None;
+                        pending.due = Instant::now() + Duration::from_millis(150);
+                        if let Err(error) = result {
+                            let pending = paste.take().unwrap();
+                            if let Some(worker) = &restoring {
+                                worker.finish(0);
+                            }
+                            let _ = report_tx.send(Report {
+                                context: pending.context,
+                                result: Err(error),
+                                prepared_keyboard: false,
+                            });
+                        }
+                    }
+                }
+                if paste
+                    .as_ref()
+                    .is_some_and(|p| p.preparing.is_none() && Instant::now() >= p.due)
+                {
                     let pending = paste.take().unwrap();
                     let result = (|| -> Result<String> {
                         ensure!(!stopped.load(Ordering::Acquire), "Text action cancelled");
@@ -559,14 +795,15 @@ impl Worker {
                         }
                         Ok("Text paste sent to the focused application".into())
                     })();
-                    if result.is_err() {
-                        ready.store(false, Ordering::Release);
-                        holds.clear();
-                        dial_holds.clear();
-                        dials.clear();
-                        if let Some(mut failed) = keyboard.take() {
-                            let _ = failed.release_all();
-                        }
+                    clear_failed_keyboard(
+                        &mut keyboard,
+                        &ready,
+                        &mut holds,
+                        &mut dial_holds,
+                        &mut dials,
+                    );
+                    if let (Some(worker), Some(delay)) = (&restoring, pending.restore_delay) {
+                        worker.finish(delay);
                     }
                     let _ = report_tx.send(Report {
                         context: pending.context,
@@ -588,10 +825,15 @@ impl Worker {
                         prepared_keyboard: false,
                     });
                 }
+                let typing_active = typing_state.is_typing();
+                let keyboard_busy = paste.is_some() || typing_active;
                 if let Some(active) = &mut keyboard {
-                    let events = dials.poll(Instant::now(), paste.is_none());
+                    let events = dials.poll(Instant::now(), !keyboard_busy);
                     if let Err(error) = emit_dial_events(events, active, &mut dial_holds) {
                         if let Some(pending) = paste.take() {
+                            if let Some(worker) = &restoring {
+                                worker.finish(0);
+                            }
                             let _ = report_tx.send(Report {
                                 context: pending.context,
                                 result: Err(anyhow::anyhow!(
@@ -600,13 +842,13 @@ impl Worker {
                                 prepared_keyboard: false,
                             });
                         }
-                        ready.store(false, Ordering::Release);
-                        holds.clear();
-                        dial_holds.clear();
-                        dials.clear();
-                        if let Some(mut failed) = keyboard.take() {
-                            let _ = failed.release_all();
-                        }
+                        clear_failed_keyboard(
+                            &mut keyboard,
+                            &ready,
+                            &mut holds,
+                            &mut dial_holds,
+                            &mut dials,
+                        );
                         let _ = report_tx.send(Report {
                             context: String::new(),
                             result: Err(error),
@@ -637,16 +879,27 @@ impl Worker {
                 });
                 requests.retain(|task| !task.is_finished());
                 let now = Instant::now();
-                let wait = dials.wait(now, paste.is_none()).min(
-                    paste.as_ref().map_or(Duration::from_millis(50), |p| {
-                        p.due.saturating_duration_since(now)
+                let wait = dials.wait(now, !keyboard_busy).min(paste.as_ref().map_or(
+                    Duration::from_millis(if typing_active && !deferred.is_empty() {
+                        5
+                    } else {
+                        50
                     }),
-                );
-                let queued = if paste.is_none() {
-                    deferred.pop_front()
-                } else {
-                    None
-                };
+                    |p| {
+                        if p.preparing.is_some() {
+                            Duration::from_millis(5)
+                        } else {
+                            p.due.saturating_duration_since(now)
+                        }
+                    },
+                ));
+                let queued = received_during_overflow.take().or_else(|| {
+                    if !keyboard_busy {
+                        deferred.pop_front()
+                    } else {
+                        None
+                    }
+                });
                 let job = match queued
                     .map(Ok)
                     .unwrap_or_else(|| receiver.recv_timeout(wait))
@@ -658,54 +911,86 @@ impl Worker {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                if paste.is_some() {
-                    let priority = match &job.plan {
-                        Plan::Release => {
-                            if holds.contains_key(&job.context) {
-                                deferred.retain(|queued| {
-                                    !(queued.context == job.context
-                                        && matches!(queued.plan, Plan::Press(_)))
-                                });
-                                true
-                            } else {
-                                !deferred.iter().any(|queued| {
-                                    queued.context == job.context
-                                        && matches!(queued.plan, Plan::Press(_))
-                                })
-                            }
-                        }
-                        Plan::CancelDials(contexts) => {
+                if epoch != overflow.load(Ordering::Acquire) {
+                    received_during_overflow = Some(job);
+                    continue;
+                }
+                if job.lost_release(epoch) {
+                    let _ = report_tx.send(Report {
+                        context: job.context,
+                        result: Err(anyhow::anyhow!(
+                            "Queued shortcut cancelled after input queue overflow"
+                        )),
+                        prepared_keyboard: false,
+                    });
+                    continue;
+                }
+                // Releases and cancellations also fence work still waiting to press.
+                let priority = match &job.plan {
+                    Plan::Release if paste.is_some() && !holds.contains_key(&job.context) => {
+                        !deferred.iter().any(|queued| {
+                            queued.context == job.context && matches!(queued.plan, Plan::Press(_))
+                        })
+                    }
+                    Plan::Release => {
+                        deferred.retain(|queued| {
+                            !(queued.context == job.context
+                                && matches!(queued.plan, Plan::Press(_)))
+                        });
+                        true
+                    }
+                    Plan::CancelDials(contexts) => {
+                        deferred.retain(|queued| {
+                            !(contexts.contains(&queued.context)
+                                && matches!(queued.plan, Plan::Dial { .. }))
+                        });
+                        true
+                    }
+                    Plan::CommandCancel(_) => true,
+                    _ => false,
+                };
+                if (paste.is_some() && !priority)
+                    || (typing_active && job.plan.conflicts_with_typing())
+                {
+                    if deferred.len() < 32 {
+                        deferred.push_back(job);
+                    } else {
+                        if matches!(job.plan, Plan::Release) {
                             deferred.retain(|queued| {
-                                !(contexts.contains(&queued.context)
-                                    && matches!(queued.plan, Plan::Dial { .. }))
-                            });
-                            true
-                        }
-                        Plan::CommandCancel(_) => true,
-                        _ => false,
-                    };
-                    if !priority {
-                        if deferred.len() < 32 {
-                            deferred.push_back(job);
-                        } else {
-                            // A release rejected under pressure must not leave a
-                            // still-deferred press to execute without its release.
-                            if matches!(job.plan, Plan::Release) {
-                                deferred.retain(|queued| {
-                                    !(queued.context == job.context
-                                        && matches!(queued.plan, Plan::Press(_)))
-                                });
-                            }
-                            let _ = report_tx.send(Report {
-                                context: job.context,
-                                result: Err(anyhow::anyhow!(
-                                    "System action queue is full during text paste"
-                                )),
-                                prepared_keyboard: false,
+                                !(queued.context == job.context
+                                    && matches!(queued.plan, Plan::Press(_)))
                             });
                         }
+                        let _ = report_tx.send(Report {
+                            context: job.context,
+                            result: Err(anyhow::anyhow!(
+                                "System action queue is full during text input"
+                            )),
+                            prepared_keyboard: job.plan.prepares_keyboard(),
+                        });
+                    }
+                    continue;
+                }
+                if matches!(job.plan, Plan::BluetoothVolumeSync) {
+                    if requests.len() >= 8 {
+                        let _ = report_tx.send(Report {
+                            context: job.context,
+                            result: Err(anyhow::anyhow!("Too many background requests")),
+                            prepared_keyboard: false,
+                        });
                         continue;
                     }
+                    let reports = report_tx.clone();
+                    let cancelled = stopped.clone();
+                    requests.push(thread::spawn(move || {
+                        let result = crate::bluetooth_volume::sync(&cancelled);
+                        let _ = reports.send(Report {
+                            context: job.context,
+                            result,
+                            prepared_keyboard: false,
+                        });
+                    }));
+                    continue;
                 }
                 if let Plan::Get(url) = job.plan {
                     if requests.len() >= 8 {
@@ -717,21 +1002,9 @@ impl Worker {
                         continue;
                     }
                     let reports = report_tx.clone();
+                    let cancelled = stopped.clone();
                     requests.push(thread::spawn(move || {
-                        let result = (|| -> Result<String> {
-                            let client = reqwest::blocking::Client::builder()
-                                .connect_timeout(Duration::from_secs(2))
-                                .timeout(Duration::from_secs(5))
-                                .redirect(reqwest::redirect::Policy::limited(5))
-                                .build()?;
-                            let response = client
-                                .get(url)
-                                .send()
-                                .map_err(|e| e.without_url())?
-                                .error_for_status()
-                                .map_err(|e| e.without_url())?;
-                            Ok(format!("Background request returned {}", response.status()))
-                        })();
+                        let result = background_get(url, &cancelled);
                         let _ = reports.send(Report {
                             context: job.context,
                             result,
@@ -773,13 +1046,7 @@ impl Worker {
                         let actor = typing
                             .as_ref()
                             .context("Enable desktop typing in Text settings first")?;
-                        actor.type_text(&job.context, &text, enter)?;
-                        // Keep keyboard actions FIFO-ordered. UI cancellation uses Shared
-                        // directly and never waits behind this queue.
-                        while typing_state.is_typing() && !stopped.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Ok(())
+                        actor.type_text(&job.context, &text, enter)
                     })();
                     if let Err(error) = result {
                         let _ = report_tx.send(Report {
@@ -791,17 +1058,6 @@ impl Worker {
                     continue;
                 }
                 let paste_job = matches!(&job.plan, Plan::Paste { .. });
-                let keyboard_action = matches!(
-                    job.plan,
-                    Plan::PrepareKeyboard
-                        | Plan::Chord(_)
-                        | Plan::Press(_)
-                        | Plan::Release
-                        | Plan::Repeat(_, _)
-                        | Plan::Dial { .. }
-                        | Plan::CancelDials(_)
-                        | Plan::Paste { .. }
-                );
                 let prepared_keyboard = job.plan.prepares_keyboard();
                 let result = (|| -> Result<String> {
                     match job.plan {
@@ -877,7 +1133,7 @@ impl Worker {
                         }
                         Plan::Scroll { ticks, horizontal } => {
                             if mouse.is_none() {
-                                mouse = Some(crate::system_mouse::Mouse::new()?);
+                                mouse = Some(crate::system_mouse::Mouse::new(&stopped)?);
                             }
                             ensure!(!stopped.load(Ordering::Acquire), "Scroll cancelled");
                             if let Err(error) = mouse.as_mut().unwrap().scroll(ticks, horizontal) {
@@ -894,12 +1150,31 @@ impl Worker {
                         } => {
                             prepare_keyboard(&mut keyboard, &ready, &stopped)?;
                             ensure!(!stopped.load(Ordering::Acquire), "Text action cancelled");
-                            crate::system_clipboard::set_text(&mut clipboard, text)?;
-                            keyboard.as_mut().unwrap().send_chord(&shortcut)?;
+                            let preparing = if job.restore.enabled {
+                                let worker = restoring.get_or_insert_with(
+                                    crate::system_clipboard::restore::Worker::new,
+                                );
+                                Some((worker.prepare(text)?, shortcut))
+                            } else {
+                                if let Some(worker) = &restoring {
+                                    worker.abandon();
+                                }
+                                let written =
+                                    crate::system_clipboard::set_text(&mut clipboard, text);
+                                send_paste_shortcut(
+                                    written,
+                                    &stopped,
+                                    keyboard.as_mut(),
+                                    &shortcut,
+                                )?;
+                                None
+                            };
                             paste = Some(PendingPaste {
                                 context: job.context.clone(),
                                 enter,
                                 due: Instant::now() + Duration::from_millis(150),
+                                preparing,
+                                restore_delay: job.restore.enabled.then_some(job.restore.delay_ms),
                             });
                             Ok(String::new())
                         }
@@ -922,7 +1197,7 @@ impl Worker {
                             children.push((job.context.clone(), child));
                             Ok("Application launch requested".into())
                         }
-                        Plan::Get(_) => unreachable!(),
+                        Plan::Get(_) | Plan::BluetoothVolumeSync => unreachable!(),
                         Plan::Release => {
                             if let Some(token) = holds.remove(&job.context)
                                 && let Some(keyboard) = &mut keyboard
@@ -971,23 +1246,24 @@ impl Worker {
                         }
                     }
                 })();
-                if keyboard_action && result.is_err() {
-                    if let Some(pending) = paste.take() {
-                        let _ = report_tx.send(Report {
-                            context: pending.context,
-                            result: Err(anyhow::anyhow!(
-                                "Text paste cancelled after keyboard failure"
-                            )),
-                            prepared_keyboard: false,
-                        });
+                if clear_failed_keyboard(
+                    &mut keyboard,
+                    &ready,
+                    &mut holds,
+                    &mut dial_holds,
+                    &mut dials,
+                ) && let Some(pending) = paste.take()
+                {
+                    if let Some(worker) = &restoring {
+                        worker.finish(0);
                     }
-                    ready.store(false, Ordering::Release);
-                    holds.clear();
-                    dial_holds.clear();
-                    dials.clear();
-                    if let Some(mut failed) = keyboard.take() {
-                        let _ = failed.release_all();
-                    }
+                    let _ = report_tx.send(Report {
+                        context: pending.context,
+                        result: Err(anyhow::anyhow!(
+                            "Text paste cancelled after keyboard failure"
+                        )),
+                        prepared_keyboard: false,
+                    });
                 }
                 if paste_job && result.is_ok() {
                     continue;
@@ -1003,6 +1279,7 @@ impl Worker {
                 let _ = keyboard.release_all();
             }
             drop(keyboard); // Release held controls before waiting on pending HTTP work.
+            drop(restoring);
             if let Some(worker) = &applications {
                 worker.cancel();
             }
@@ -1020,12 +1297,14 @@ impl Worker {
             }
         });
         Self {
+            clipboard_preferences: Default::default(),
             typing_status,
             command_results,
             sender,
             reports,
             stop,
             keyboard_ready,
+            input_epoch,
             thread: Some(thread),
         }
     }
@@ -1034,16 +1313,33 @@ impl Worker {
             !self.stop.load(Ordering::Acquire),
             "System actions are stopped"
         );
-        self.sender.try_send(Job{context:context.into(),plan}).map_err(|error|{
-            if let mpsc::TrySendError::Full(job) = &error
-                && matches!(job.plan, Plan::Type { .. } | Plan::PrepareTyping) {
-                return anyhow::anyhow!("Typing queue is full; wait for the current text or stop typing");
-            }
-            // A lost release must never leave a modifier held. Stop drains no more
-            // presses and destroys the keyboard, releasing every held key.
-            self.cancel();
-            anyhow::anyhow!("System action queue is full; keyboard released. Restart Deckforge to resume system actions")
-        })
+        let job = Job {
+            context: context.into(),
+            plan,
+            restore: self.clipboard_preferences,
+            input_epoch: self.input_epoch.load(Ordering::Acquire),
+        };
+        match self.sender.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => bail!("System actions are stopped"),
+            Err(mpsc::TrySendError::Full(job)) => match job.plan {
+                Plan::Type { .. } | Plan::PrepareTyping => {
+                    bail!("Typing queue is full; wait for the current text or stop typing");
+                }
+                Plan::Release | Plan::CancelDials(_) if self.typing_status.is_typing() => {
+                    self.input_epoch.fetch_add(1, Ordering::AcqRel);
+                    bail!("System action queue is full; queued keyboard holds cancelled");
+                }
+                Plan::Release | Plan::CancelDials(_) => {
+                    // A lost release must never leave a modifier held.
+                    self.cancel();
+                    bail!(
+                        "System action queue is full; keyboard released. Restart Deckforge to resume system actions"
+                    );
+                }
+                _ => bail!("System action queue is full; try again"),
+            },
+        }
     }
     pub fn drain(&self) -> Vec<Report> {
         self.reports.try_iter().collect()
@@ -1069,9 +1365,7 @@ fn prepare_keyboard(
 ) -> Result<()> {
     if keyboard.is_none() {
         ready.store(false, Ordering::Release);
-        let mut active = crate::system_keyboard::Keyboard::new()?;
-        active.bind_cancellation(stopped.clone());
-        *keyboard = Some(active);
+        *keyboard = Some(crate::system_keyboard::Keyboard::new(stopped.clone())?);
     }
     ensure!(
         !stopped.load(Ordering::Acquire),
@@ -1094,6 +1388,8 @@ impl Drop for Worker {
 #[cfg(test)]
 #[path = "system_actions/focused_clipboard_test.rs"]
 mod focused_clipboard_test;
+#[cfg(test)]
+pub(crate) use focused_clipboard_test::verify_blocked_clipboard_releases;
 
 #[cfg(test)]
 mod tests {
@@ -1113,10 +1409,12 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let (_, reports) = mpsc::channel();
         let worker = Worker {
+            clipboard_preferences: Default::default(),
             sender,
             reports,
             stop: Arc::new(AtomicBool::new(false)),
             keyboard_ready: Arc::new(AtomicBool::new(false)),
+            input_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             typing_status: crate::system_typing::Shared::default(),
             command_results: crate::system_command::capture::Records::default(),
@@ -1135,10 +1433,252 @@ mod tests {
         );
         assert!(!worker.stop.load(Ordering::Acquire));
         assert_eq!(receiver.recv().unwrap().context, "first");
+        worker.typing_status.simulate_typing(true);
+        worker
+            .submit("queued-press", Plan::Press(vec![29].into()))
+            .unwrap();
+        assert!(worker.submit("queued-press", Plan::Release).is_err());
+        assert!(!worker.stop.load(Ordering::Acquire));
+        assert!(
+            receiver
+                .recv()
+                .unwrap()
+                .lost_release(worker.input_epoch.load(Ordering::Acquire))
+        );
+        worker.typing_status.simulate_typing(false);
+
         worker.submit("release", Plan::Release).unwrap();
         assert!(worker.submit("lost-release", Plan::Release).is_err());
         assert!(worker.stop.load(Ordering::Acquire));
     }
+    #[test]
+    fn active_typing_defers_keyboard_jobs_and_services_other_jobs() -> Result<()> {
+        let file = tempfile::tempfile()?;
+        let worker = Worker::start(Some(crate::system_keyboard::Keyboard::with_test_writer(
+            file.try_clone()?,
+        )));
+        worker.typing_status.simulate_typing(true);
+        worker.submit("queued-chord", Plan::Chord(vec![194].into()))?;
+        worker.submit("queued-press", Plan::Press(vec![29].into()))?;
+        worker.submit(
+            "queued-dial",
+            Plan::Dial {
+                stroke: crate::system_dial::Stroke {
+                    keys: vec![194].into(),
+                    gesture: 0,
+                    interval: Duration::from_secs(5),
+                },
+                count: 1,
+                coalesce: true,
+            },
+        )?;
+        let directory = tempfile::tempdir()?;
+        worker.submit(
+            "launch",
+            Plan::Launch {
+                program: directory.path().join("missing-program"),
+                args: Vec::new(),
+            },
+        )?;
+        worker.submit("command-stop", Plan::CommandCancel("already-exited".into()))?;
+        worker.submit(
+            "dial-stop",
+            Plan::CancelDials(HashSet::from(["queued-dial".into()])),
+        )?;
+        worker.submit("queued-press", Plan::Release)?;
+
+        for (context, expected) in [
+            ("launch", "Could not launch application"),
+            ("command-stop", "Command is no longer running"),
+            ("dial-stop", "Departing dial shortcuts cancelled"),
+            ("queued-press", "Keyboard shortcut released"),
+        ] {
+            let report = worker.reports.recv_timeout(Duration::from_secs(1))?;
+            assert_eq!(report.context, context);
+            assert_eq!(
+                report.result.unwrap_or_else(|error| error.to_string()),
+                expected
+            );
+        }
+        assert!(worker.typing_status.is_typing());
+        assert_eq!(file.metadata()?.len(), 0);
+
+        worker.submit(
+            "supervised",
+            Plan::Command(crate::system_command::Config {
+                program: "/usr/bin/sleep".into(),
+                args: vec!["5".into()],
+                directory: directory.path().into(),
+                output: crate::system_command::Output::Show,
+                timeout_seconds: 5,
+                environment: Vec::new(),
+            }),
+        )?;
+        assert_eq!(
+            worker
+                .reports
+                .recv_timeout(Duration::from_secs(1))?
+                .result?,
+            "Command running"
+        );
+        let id = worker.command_results.summary("supervised").unwrap().id;
+        worker.submit("supervised", Plan::CommandCancel(id))?;
+        assert_eq!(
+            worker
+                .reports
+                .recv_timeout(Duration::from_secs(1))?
+                .result?,
+            "Command stop requested"
+        );
+        let completed = worker.reports.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(completed.context, "supervised");
+        assert_eq!(
+            worker.command_results.summary("supervised").unwrap().state,
+            "cancelled"
+        );
+
+        worker.typing_status.simulate_typing(false);
+        let report = worker.reports.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(report.context, "queued-chord");
+        report.result?;
+        let frame = 2 * std::mem::size_of::<libc::input_event>() as u64;
+        assert_eq!(file.metadata()?.len(), 2 * frame);
+        assert!(worker.reports.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn paste_cleanup_preserves_healthy_input_and_resets_a_failed_device() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let mut keyboard = Some(crate::system_keyboard::Keyboard::with_test_writer(
+            temp.as_file().try_clone()?,
+        ));
+        let ready = AtomicBool::new(true);
+        let mut holds = HashMap::from([("held".into(), keyboard.as_mut().unwrap().press(&[29])?)]);
+        let mut dial_holds = HashMap::new();
+        let mut dials = crate::system_dial::Dials::default();
+        let short = vec![29, 47].into();
+        let running = AtomicBool::new(false);
+        let before = temp.as_file().metadata()?.len();
+        let error = send_paste_shortcut(
+            Err(anyhow::anyhow!("Clipboard worker stopped")),
+            &running,
+            keyboard.as_mut(),
+            &short,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Clipboard worker stopped");
+        assert!(!clear_failed_keyboard(
+            &mut keyboard,
+            &ready,
+            &mut holds,
+            &mut dial_holds,
+            &mut dials
+        ));
+        assert_eq!(temp.as_file().metadata()?.len(), before);
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+
+        // send_chord can fail before reaching uinput, like a failed layout query.
+        keyboard.as_mut().unwrap().bind_cancellation(cancelled);
+        assert!(
+            keyboard
+                .as_mut()
+                .unwrap()
+                .send_chord(&vec![29, 47].into())
+                .is_err()
+        );
+        assert!(!clear_failed_keyboard(
+            &mut keyboard,
+            &ready,
+            &mut holds,
+            &mut dial_holds,
+            &mut dials
+        ));
+        assert!(ready.load(Ordering::Acquire));
+        let token = holds.remove("held").unwrap();
+        keyboard.as_mut().unwrap().release(token)?;
+
+        keyboard = Some(crate::system_keyboard::Keyboard::with_test_writer(
+            fs::File::open(temp.path())?,
+        ));
+        holds.insert("stale".into(), token);
+        assert!(
+            keyboard
+                .as_mut()
+                .unwrap()
+                .send_chord(&vec![29, 47].into())
+                .is_err()
+        );
+        assert!(clear_failed_keyboard(
+            &mut keyboard,
+            &ready,
+            &mut holds,
+            &mut dial_holds,
+            &mut dials
+        ));
+        assert!(keyboard.is_none());
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(holds.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn redirects_bound_hops_and_reject_downgrade_and_public_to_local() -> Result<()> {
+        let public = url::Url::parse("https://example.test/")?;
+        for target in [
+            "http://example.test/",
+            "https://localhost./",
+            "https://127.42.0.1/",
+            "https://169.254.169.254/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://[::1]/",
+            "https://[::ffff:127.42.0.1]/",
+            "https://[fe80::1]/",
+            "https://[fd00::1]/",
+        ] {
+            assert!(
+                validate_redirect(&url::Url::parse(target)?, std::slice::from_ref(&public))
+                    .is_err(),
+                "{target}"
+            );
+        }
+        let loopback = url::Url::parse("http://127.0.0.1:8080/start")?;
+        let webhook = loopback.join("/webhook")?;
+        validate_redirect(&webhook, std::slice::from_ref(&loopback))?;
+        validate_redirect(&public, &vec![public.clone(); 5])?;
+        assert!(validate_redirect(&public, &vec![public.clone(); 6]).is_err());
+        assert!(validate_redirect(&webhook, &[loopback, public]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_shutdown_cancels_a_get_with_no_response() -> Result<()> {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let (accepted, waiting) = mpsc::channel();
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut bytes = [0; 4096];
+            ensure!(stream.read(&mut bytes)? != 0, "No HTTP request received");
+            accepted.send(())?;
+            // The worker must close the connection while the fixture is still waiting.
+            assert_eq!(stream.read(&mut bytes)?, 0);
+            Ok(())
+        });
+        let worker = Worker::new();
+        worker.submit("hung-get", Plan::Get(format!("http://{address}/hang")))?;
+        waiting.recv_timeout(Duration::from_secs(2))?;
+        let start = Instant::now();
+        drop(worker);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        server.join().unwrap()?;
+        Ok(())
+    }
+
     #[test]
     fn worker_services_dial_deadlines_cancellation_and_shutdown_without_desktop_input() {
         for cancel in [true, false] {

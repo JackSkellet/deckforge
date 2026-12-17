@@ -4,9 +4,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tungstenite::{Message, client::IntoClientRequest};
 const MODULE: &str = "StreamDeckPlugin.so";
@@ -35,23 +37,54 @@ fn bundle() -> Result<Option<PathBuf>> {
         .into_iter()
         .find(|p| p.join("build.json").is_file()))
 }
+const MAX_MODULE: u64 = 128 * 1024 * 1024;
+
+fn regular_file(path: &Path, limit: u64) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= limit,
+        "Invalid or oversized OBS bridge file"
+    );
+    Ok(file)
+}
+
+fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    regular_file(path, limit)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "OBS bridge file exceeds its limit"
+    );
+    Ok(bytes)
+}
+
 fn digest(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    ensure!(bytes.len() < 128 * 1024 * 1024, "OBS module is too large");
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(read_file(path, MAX_MODULE)?)
+    ))
 }
+
 fn manifest(root: &Path) -> Result<Value> {
-    let file = fs::read(root.join("build.json"))?;
-    ensure!(file.len() <= 32 * 1024, "Invalid OBS bridge manifest");
-    Ok(serde_json::from_slice(&file)?)
+    Ok(serde_json::from_slice(&read_file(
+        &root.join("build.json"),
+        32 * 1024,
+    )?)?)
 }
+
 fn validate(root: &Path) -> Result<Value> {
     let info = manifest(root)?;
+    let elf = read_file(&root.join(MODULE), MAX_MODULE)?;
     ensure!(
-        info["sha256"].as_str() == Some(&digest(&root.join(MODULE))?),
+        info["sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(&elf))),
         "OBS bridge checksum mismatch"
     );
-    let elf = fs::read(root.join(MODULE))?;
     let machine = if cfg!(target_arch = "x86_64") {
         62u16
     } else if cfg!(target_arch = "aarch64") {
@@ -86,8 +119,15 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
             copy_tree(&item.path(), &target.join(item.file_name()))?;
         }
     } else {
-        ensure!(source.is_file(), "Invalid OBS bridge package entry");
-        fs::copy(source, target)?;
+        let mut input = regular_file(source, MAX_MODULE)?.take(MAX_MODULE + 1);
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(target)?;
+        ensure!(
+            io::copy(&mut input, &mut output)? <= MAX_MODULE,
+            "OBS bridge file exceeds its limit"
+        );
     }
     Ok(())
 }
@@ -131,21 +171,73 @@ fn install(source: &Path, target: &Path) -> Result<()> {
     fs::rename(pending.path(), target)?;
     Ok(())
 }
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let delay = self.deadline.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(delay)
+    }
+}
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buffer)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn version(value: &Value) -> Option<String> {
+    Some(
+        value
+            .as_str()?
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(120)
+            .collect(),
+    )
+}
 fn probe() -> Option<Value> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024))
+        .max_frame_size(Some(64 * 1024));
     for port in PORTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(120)) else {
+        let Ok(stream) =
+            TcpStream::connect_timeout(&address, remaining.min(Duration::from_millis(120)))
+        else {
             continue;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let stream = DeadlineStream {
+            stream,
+            deadline: deadline.min(Instant::now() + Duration::from_millis(500)),
+        };
         let mut request = format!("ws://127.0.0.1:{port}/")
             .into_client_request()
             .ok()?;
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", "streamdeck-obs".parse().ok()?);
-        let Ok((mut socket, response)) = tungstenite::client(request, stream) else {
+        let Ok((mut socket, response)) =
+            tungstenite::client::client_with_config(request, stream, Some(config))
+        else {
             continue;
         };
         if response
@@ -165,13 +257,13 @@ fn probe() -> Option<Value> {
             if let Message::Text(text) = message
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
                 && value["id"] == "deckforge-probe"
-                && value["result"]["obsverstr"].is_string()
-                && value["result"]["version"].is_string()
+                && let (Some(obs), Some(bridge)) = (
+                    version(&value["result"]["obsverstr"]),
+                    version(&value["result"]["version"]),
+                )
             {
                 let _ = socket.close(None);
-                return Some(
-                    json!({"port":port,"obs_version":value["result"]["obsverstr"],"bridge_version":value["result"]["version"]}),
-                );
+                return Some(json!({"port":port,"obs_version":obs,"bridge_version":bridge}));
             }
         }
     }
@@ -199,6 +291,40 @@ pub fn request(payload: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_file_and_probe_inputs_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("manifest");
+        let link = root.path().join("link");
+        fs::write(&file, b"0123456789").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_file(&file, 9).is_err());
+        assert!(read_file(&link, 10).is_err());
+        let fifo = root.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_file(&fifo, 10).is_err());
+        let shown = version(&json!(format!("OBS\u{1b}{}", "x".repeat(200)))).unwrap();
+        assert_eq!(shown.len(), 120);
+        assert!(!shown.contains('\u{1b}'));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let mut stream = DeadlineStream {
+            stream,
+            deadline: Instant::now(),
+        };
+        assert_eq!(
+            stream.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn install_checks_architecture_checksum_and_preserves_existing_files() {
         let temp = tempfile::tempdir().unwrap();

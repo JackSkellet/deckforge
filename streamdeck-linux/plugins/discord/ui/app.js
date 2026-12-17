@@ -234,8 +234,10 @@ function addSelector(row, key) {
       custom.hidden = false;
       input.value = settings[key] ?? "";
       input.focus();
-    } else
-      persist(key, select.value === unselectedValue ? undefined : select.value);
+    } else {
+      const value = select.value === unselectedValue ? undefined : select.value;
+      persist(key, key === "channel" && action.endsWith(".channel.voice") && value === "" ? "[leave]" : value);
+    }
   };
   input.onchange = () => {
     const value = input.value.trim();
@@ -378,7 +380,7 @@ function renderFields() {
       input.disabled = true;
       note(
         row,
-        "Long-press actions are not available yet. The saved value is retained.",
+        "The original Discord 2.4 plugin does not implement long-press actions. The saved value is retained.",
       );
     }
     if (key === "icon") {
@@ -391,15 +393,7 @@ function renderFields() {
           "Dynamic styles show a live volume meter in Adjust and Set modes.",
         );
       else {
-        for (const choice of input.options)
-          if (choice.value !== "static") {
-            choice.disabled = true;
-            choice.textContent += " (not available yet)";
-          }
-        note(
-          row,
-          "Dynamic server avatars are not available yet. An imported dynamic choice is retained until you select Static.",
-        );
+        note(row, "Static shows the server icon. Dynamic shows up to three participants in your selected voice channel, with speaking, mute and deafen indicators.");
       }
     }
     if (key === "volAdjustValue")
@@ -467,7 +461,7 @@ function refreshLists() {
     const current =
       voiceChannel && typeof settings[key] !== "string"
         ? unselectedValue
-        : String(settings[key] ?? "");
+        : voiceChannel && settings[key] === "[leave]" ? "" : String(settings[key] ?? "");
     const items = entries(key);
     select.replaceChildren();
     option(

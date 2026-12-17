@@ -24,7 +24,11 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::Cursor,
+    io::{Cursor, Read, Seek, Write},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -35,8 +39,13 @@ use tokio::sync::mpsc;
 mod appearance;
 mod applications;
 mod audio;
+mod automatic_backups;
+mod backup_export;
+mod backups;
+pub use automatic_backups::create as create_automatic_backup;
 mod brightness;
 mod children;
+mod clipboard_restore;
 mod controller_background;
 mod device;
 mod device_management;
@@ -49,6 +58,7 @@ mod export;
 mod feedback;
 mod file_open;
 mod folder_exit;
+mod font_preferences;
 mod history;
 mod icon_packs;
 mod image_cropper;
@@ -87,6 +97,7 @@ use inspectors::Inspector;
 use library::Library;
 
 type Shared = Arc<Mutex<Host>>;
+const MAX_PENDING_SOCKETS: usize = 32;
 
 /// The native editor uses this in-process controller, without HTTP or a browser.
 #[derive(Clone)]
@@ -99,6 +110,20 @@ impl Controller {
     }
     pub fn on_redraw(&self, callback: impl Fn() + Send + Sync + 'static) {
         self.shared.lock().unwrap().redraw = Some(Box::new(callback));
+    }
+    pub fn set_editor_visible(&self, visible: bool) {
+        let mut host = self.shared.lock().unwrap();
+        let was_visible = host.editor_visible;
+        host.editor_visible = visible;
+        if let Some(mixer) = &host.mixer {
+            mixer.set_meters_active(visible);
+        }
+        if visible && !was_visible {
+            if let Err(error) = host.render_all_devices() {
+                host.log(format!("Editor open render: {error:#}"));
+            }
+            host.multi_notify.notify_one();
+        }
     }
     pub fn snapshot(&self) -> Value {
         snapshot(&self.shared.lock().unwrap())
@@ -165,6 +190,9 @@ impl Controller {
                     .context("Update ticket missing")?,
             );
         }
+        if request["command"] == "font_preferences" {
+            return self.font_preferences_command(request);
+        }
         if request["command"] == "appearance" {
             return self.appearance_command(request);
         }
@@ -210,6 +238,7 @@ pub struct HostOptions {
 struct EmbeddedChannels {
     ready: std::sync::mpsc::Sender<Controller>,
     stop: tokio::sync::oneshot::Receiver<()>,
+    editor_visible: bool,
 }
 pub struct EmbeddedHost {
     pub controller: Controller,
@@ -230,7 +259,11 @@ impl Drop for EmbeddedHost {
         }
     }
 }
+#[cfg(test)]
 pub fn start(options: HostOptions) -> Result<EmbeddedHost> {
+    start_with_visibility(options, true)
+}
+pub fn start_with_visibility(options: HostOptions, editor_visible: bool) -> Result<EmbeddedHost> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let worker = std::thread::spawn(move || {
@@ -239,6 +272,7 @@ pub fn start(options: HostOptions) -> Result<EmbeddedHost> {
             Some(EmbeddedChannels {
                 ready: ready_tx,
                 stop: stop_rx,
+                editor_visible,
             }),
         ))
     });
@@ -332,25 +366,53 @@ struct Plugin {
     sender: Option<mpsc::UnboundedSender<Value>>,
 }
 fn stop_child(child: &mut Option<Child>) {
-    if let Some(mut child) = child.take() {
-        if child.try_wait().ok().flatten().is_none() {
-            // Give owned plugins a bounded chance to release held controls and
-            // flush remote commands. A non-cooperating child is still reaped.
+    let Some(mut child) = child.take() else {
+        return;
+    };
+    let pid = child.id() as libc::pid_t;
+    let owned_group = unsafe { libc::getpgid(pid) } == pid;
+    let target = if owned_group { -pid } else { pid };
+    let live = child.try_wait().ok().flatten().is_none();
+    if owned_group || live {
+        unsafe {
+            libc::kill(target, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(750);
+        while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if owned_group || child.try_wait().ok().flatten().is_none() {
             unsafe {
-                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-            }
-            let deadline = std::time::Instant::now() + Duration::from_millis(750);
-            while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
+                libc::kill(target, libc::SIGKILL);
             }
         }
-        let _ = child.wait();
+    }
+    let _ = child.wait();
+}
+
+fn retire_child(
+    child: Option<Child>,
+    drain: Option<transport::Drain>,
+    runtime: Option<&tokio::runtime::Handle>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if child.is_none() && drain.is_none() {
+        return None;
+    }
+    let work = move || {
+        let mut child = child;
+        if drain.is_some_and(|drain| !drain.wait()) {
+            eprintln!("Plugin output drain failed or timed out");
+        }
+        stop_child(&mut child);
+    };
+    if let Some(runtime) = runtime {
+        Some(runtime.spawn_blocking(work))
+    } else {
+        work();
+        None
     }
 }
+
 impl Plugin {
     /// Revoke new output and give the independent writer a bounded flush window.
     /// This is transport completion, not acknowledgement of plugin side effects.
@@ -407,6 +469,10 @@ struct Saved {
     #[serde(default)]
     suppress_multi_feedback: bool,
     #[serde(default)]
+    clipboard_restore: crate::system_clipboard::restore::Preferences,
+    #[serde(default)]
+    font_preferences: crate::global_fonts::Preferences,
+    #[serde(default)]
     plugin_asset_ids: HashMap<PathBuf, (u64, u64)>,
     #[serde(default)]
     disabled_plugins: BTreeSet<PathBuf>,
@@ -450,6 +516,8 @@ struct Host {
     smart_profiles: smart_profiles::Configs,
     smart: smart_profiles::Runtime,
     suppress_multi_feedback: bool,
+    clipboard_restore: crate::system_clipboard::restore::Preferences,
+    font_preferences: crate::global_fonts::Preferences,
     plugin_asset_ids: HashMap<PathBuf, (u64, u64)>,
     pending_updates: HashMap<String, updates::Pending>,
     previous_plugins: HashMap<PathBuf, updates::Previous>,
@@ -505,6 +573,7 @@ struct Host {
     wheels: wheel::Runtime,
     key_image_cache: key_images::Cache,
     key_images: key_images::Runtime,
+    pending_icon_pack_review: Option<icon_packs::PendingReview>,
     folder_exit: Option<folder_exit::Pending>,
     folder_back_holds: HashMap<String, folder_exit::BackPress>,
     virtual_suppressed: HashSet<String>,
@@ -530,6 +599,7 @@ struct Host {
     profile_assets: HashMap<PathBuf, profile::ProfileBundle>,
     controller_backgrounds: controller_background::Runtime,
     diagnostics: bool,
+    editor_visible: bool,
     running: bool,
     inspectors: HashMap<String, Inspector>,
     port: u16,
@@ -541,7 +611,12 @@ struct Host {
     hardware: Option<std::sync::mpsc::Sender<Draw>>,
     device: String,
     firmware: String,
+    inspector_logs: HashMap<String, PathBuf>,
+    process_runtime: Option<tokio::runtime::Handle>,
+    retiring_plugins: HashMap<PathBuf, tokio::task::JoinHandle<()>>,
+    pending_plugin_launches: HashSet<PathBuf>,
     token: String,
+    pending_sockets: Arc<tokio::sync::Semaphore>,
     state_path: PathBuf,
     logs: Vec<String>,
     simulate: bool,
@@ -615,7 +690,6 @@ impl Host {
         if !self.canonical_graph_update {
             self.sync_all_devices();
         }
-        let pending = self.state_path.with_extension("tmp");
         #[derive(Serialize)]
         struct View<'a> {
             smart_profiles: &'a smart_profiles::Configs,
@@ -636,6 +710,8 @@ impl Host {
             application_mappings: &'a applications::Mappings,
             plugin_language: &'a str,
             suppress_multi_feedback: bool,
+            clipboard_restore: crate::system_clipboard::restore::Preferences,
+            font_preferences: &'a crate::global_fonts::Preferences,
             disabled_plugins: Vec<&'a Path>,
         }
         let data = serde_json::to_vec_pretty(&View {
@@ -663,6 +739,8 @@ impl Host {
             application_mappings: &self.application_mappings,
             plugin_language: &self.plugin_language,
             suppress_multi_feedback: self.suppress_multi_feedback,
+            clipboard_restore: self.clipboard_restore,
+            font_preferences: &self.font_preferences,
             disabled_plugins: self
                 .disabled_plugins
                 .iter()
@@ -672,17 +750,39 @@ impl Host {
         })?;
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&pending)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
+            let parent = self
+                .state_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            // Open before publishing so directory-access errors cannot look like
+            // an uncommitted save after the canonical file was already replaced.
+            let directory = fs::File::open(parent).context("Open session directory")?;
+            let mut pending = tempfile::Builder::new()
+                .prefix(".session-")
+                .suffix(".tmp")
+                .tempfile_in(parent)
+                .context("Create private session temporary file")?;
+            pending.write_all(&data).context("Write session")?;
+            pending
+                .as_file()
+                .sync_all()
+                .context("Flush session contents")?;
+            pending
+                .persist(&self.state_path)
+                .map_err(|e| e.error)
+                .context("Publish session")?;
+            // Rename is the commit point. A subsequent flush error must not
+            // trigger caller rollback and leave memory disagreeing with disk.
+            if let Err(error) = directory.sync_all() {
+                let warning = format!(
+                    "Session saved, but its directory could not be flushed: {error}. Durability across system failure is not confirmed."
+                );
+                if self.logs.last() != Some(&warning) {
+                    self.log(warning);
+                }
+            }
         }
-        fs::rename(pending, &self.state_path)?;
         self.mixer_save_due = None;
         self.mixer_save_error = None;
         Ok(())
@@ -731,17 +831,276 @@ impl Host {
             return Ok(());
         }
         // Use the current instance, preserving settings/title changes made while held.
-        let Some(mut current) = self.visible_slot(&slot.context).cloned() else {
+        let Some(previous) = self.visible_slot(&slot.context).cloned() else {
             return Ok(());
         };
-        current.state = (current.state + 1) % count as u64;
+        let mut current = previous.clone();
+        current.state = (current.state % count as u64 + 1) % count as u64;
         current.background = self.resolve_state_image(&current, current.state);
         current.title = appearance::title(&current, &self.actions);
         current.title_changed = false;
         current.image_changed = false;
         self.store_slot(current);
-        self.render()?;
-        self.persist()
+        if let Err(error) = self.persist() {
+            self.store_slot(previous);
+            return Err(error);
+        }
+        self.render()
+    }
+    pub(super) fn needs_previews(&self) -> bool {
+        self.editor_visible || self.simulate || self.diagnostics
+    }
+    fn animated_key_fingerprint(
+        &self,
+        slot: &Slot,
+        hardware_plane: bool,
+        progress: Option<u8>,
+        folder_progress: Option<u8>,
+    ) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.badges.contains_key(&slot.context) {
+            return None;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.model.hash(&mut hasher);
+        hardware_plane.hash(&mut hasher);
+        slot.uuid.hash(&mut hasher);
+        self.actions
+            .iter()
+            .any(|action| action.uuid == slot.uuid)
+            .hash(&mut hasher);
+        timer::title(slot).hash(&mut hasher);
+        let style = appearance::style(slot, &self.actions, &self.font_preferences);
+        style.font_family.hash(&mut hasher);
+        style.font_size.to_bits().hash(&mut hasher);
+        style.font_style.hash(&mut hasher);
+        style.font_underline.hash(&mut hasher);
+        style.outline_thickness.hash(&mut hasher);
+        style.show_title.hash(&mut hasher);
+        style.title_alignment.hash(&mut hasher);
+        style.title_color.hash(&mut hasher);
+        openapp::visual(&self.application_artwork, slot)
+            .is_some_and(|a| a.running == Some(true))
+            .hash(&mut hasher);
+        progress.hash(&mut hasher);
+        folder_progress.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+    fn render_animated_keys(&mut self, changed: &[String]) -> Result<()> {
+        if self.saver.active {
+            return if self.needs_previews() {
+                self.render()
+            } else {
+                Ok(())
+            };
+        }
+        let fast_path = changed.iter().all(|context| {
+            self.slots
+                .iter()
+                .any(|slot| slot.context == *context && slot.controller == "Keypad")
+        });
+        if !fast_path {
+            return self.render();
+        }
+        let needs_previews = self.needs_previews();
+        let progress = if self.suppress_multi_feedback {
+            BTreeMap::new()
+        } else {
+            self.multi.progress()
+        };
+        let folder_progress = self.folder_exit_percent().map(|(id, p)| (id.to_owned(), p));
+        let candidates: Vec<Option<Slot>> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                (changed.iter().any(|c| c == &slot.context) && display_targets::has_hardware(slot))
+                    .then(|| slot.clone())
+            })
+            .collect();
+        let mut projections: Vec<Option<Slot>> = candidates
+            .into_iter()
+            .map(|slot| slot.map(|slot| self.hardware_projection(slot)))
+            .collect();
+        let fingerprints: Vec<(Option<u64>, Option<u64>)> = self
+            .slots
+            .iter()
+            .zip(&projections)
+            .map(|(slot, projection)| {
+                if !changed.iter().any(|c| c == &slot.context) {
+                    return (None, None);
+                }
+                let p = progress.get(&slot.context).copied();
+                let fp = folder_progress
+                    .as_ref()
+                    .filter(|(c, _)| c == &slot.context)
+                    .map(|(_, percent)| *percent);
+                let mut sw_slot = slot.clone();
+                appearance::apply_user_titles(&mut sw_slot, &self.actions);
+                let sw_fp = self.animated_key_fingerprint(&sw_slot, false, p, fp);
+                let hw_fp = projection.as_ref().and_then(|projected| {
+                    let mut hw_slot = projected.clone();
+                    appearance::apply_user_titles(&mut hw_slot, &self.actions);
+                    self.animated_key_fingerprint(&hw_slot, true, p, fp)
+                });
+                (sw_fp, hw_fp)
+            })
+            .collect();
+        let mut to_cache = Vec::new();
+        let display = display_targets::Display {
+            encoder_background: None,
+            hardware_plane: false,
+            folder_progress: folder_progress.as_ref(),
+            key_images: &self.key_images,
+            application_artwork: &self.application_artwork,
+            wheels: &self.wheels,
+            progress: &progress,
+            model: self.model,
+            renderer: &self.renderer,
+            actions: &self.actions,
+            font_preferences: &self.font_preferences,
+            plugins: &self.plugins,
+            badges: &self.badges,
+            now: self.multi_clock.elapsed(),
+        };
+        let mut warnings = Vec::new();
+        for ((slot, projection), (sw_fp, hw_fp)) in self
+            .slots
+            .iter_mut()
+            .zip(&mut projections)
+            .zip(fingerprints)
+        {
+            if !changed.iter().any(|c| c == &slot.context) {
+                continue;
+            }
+            appearance::apply_user_titles(slot, &self.actions);
+            let physical = if let Some(projected) = projection {
+                if needs_previews {
+                    if let Some(fp) = sw_fp
+                        && let Some((cached_img, cached_preview)) =
+                            display.key_images.cached_rendered(&slot.context, false, fp)
+                    {
+                        if let Some(preview) = cached_preview {
+                            slot.preview = preview.to_owned();
+                        } else {
+                            let preview = display_targets::png(cached_img)?;
+                            slot.preview = preview.clone();
+                            to_cache.push((
+                                slot.context.clone(),
+                                false,
+                                fp,
+                                cached_img.clone(),
+                                Some(preview),
+                            ));
+                        }
+                    } else {
+                        let software = display.picture(slot, &mut warnings)?;
+                        let preview = display_targets::png(&software)?;
+                        slot.preview = preview.clone();
+                        if let Some(fp) = sw_fp {
+                            to_cache.push((
+                                slot.context.clone(),
+                                false,
+                                fp,
+                                Arc::new(software),
+                                Some(preview),
+                            ));
+                        }
+                    }
+                }
+                appearance::apply_user_titles(projected, &self.actions);
+                if let Some(fp) = hw_fp
+                    && let Some((cached_img, _)) =
+                        display.key_images.cached_rendered(&slot.context, true, fp)
+                {
+                    (**cached_img).clone()
+                } else {
+                    let rendered = display_targets::Display {
+                        hardware_plane: true,
+                        ..display
+                    }
+                    .picture(projected, &mut Vec::new())?;
+                    if let Some(fp) = hw_fp {
+                        to_cache.push((
+                            slot.context.clone(),
+                            true,
+                            fp,
+                            Arc::new(rendered.clone()),
+                            None,
+                        ));
+                    }
+                    rendered
+                }
+            } else if let Some(fp) = sw_fp
+                && let Some((cached_img, cached_preview)) =
+                    display.key_images.cached_rendered(&slot.context, false, fp)
+            {
+                if needs_previews {
+                    if let Some(preview) = cached_preview {
+                        slot.preview = preview.to_owned();
+                    } else {
+                        let preview = display_targets::png(cached_img)?;
+                        slot.preview = preview.clone();
+                        to_cache.push((
+                            slot.context.clone(),
+                            false,
+                            fp,
+                            cached_img.clone(),
+                            Some(preview),
+                        ));
+                    }
+                }
+                (**cached_img).clone()
+            } else {
+                let software = display.picture(slot, &mut warnings)?;
+                let preview = if needs_previews {
+                    let encoded = display_targets::png(&software)?;
+                    slot.preview = encoded.clone();
+                    Some(encoded)
+                } else {
+                    None
+                };
+                if let Some(fp) = sw_fp {
+                    to_cache.push((
+                        slot.context.clone(),
+                        false,
+                        fp,
+                        Arc::new(software.clone()),
+                        preview,
+                    ));
+                }
+                software
+            };
+            if let Some(hardware) = &self.hardware
+                && self.model.capabilities().key_images
+            {
+                let _ = hardware.send(Draw::Key(slot.index, physical));
+            }
+        }
+        for (context, hardware, fp, image, preview) in to_cache {
+            self.key_images
+                .store_rendered(&context, hardware, fp, image, preview);
+        }
+        for warning in warnings {
+            self.log(warning);
+        }
+        if self.simulate {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            for slot in &self.slots {
+                slot.preview.hash(&mut hasher);
+            }
+            let signature = hasher.finish();
+            if self.saver.normal_signature != Some(signature) && !self.saver.active {
+                self.saver.activity = self.multi_clock.elapsed();
+            }
+            self.saver.normal_signature = Some(signature);
+        }
+        if self.editor_visible
+            && let Some(redraw) = &self.redraw
+        {
+            redraw();
+        }
+        Ok(())
     }
     fn render(&mut self) -> Result<()> {
         self.update_timer_feedback();
@@ -787,17 +1146,6 @@ impl Host {
         } else {
             self.multi.progress()
         };
-        let wheel_pressed: HashSet<_> = self
-            .slots
-            .iter()
-            .flat_map(Slot::visible_flatten)
-            .filter(|s| {
-                s.uuid == crate::action_wheel::UUID
-                    && (self.key_pulse_active(&s.context)
-                        || self.held.get(&HeldControl::Dial(s.index)) == Some(&s.context))
-            })
-            .map(|s| s.context.clone())
-            .collect();
         let folder_progress = self.folder_exit_percent().map(|(id, p)| (id.to_owned(), p));
         let encoder_marker_layer = self.encoder_marker_layer()?;
         let encoder_background = self.encoder_background();
@@ -808,11 +1156,11 @@ impl Host {
             key_images: &self.key_images,
             application_artwork: &self.application_artwork,
             wheels: &self.wheels,
-            wheel_pressed: &wheel_pressed,
             progress: &progress,
             model: self.model,
             renderer: &self.renderer,
             actions: &self.actions,
+            font_preferences: &self.font_preferences,
             plugins: &self.plugins,
             badges: &self.badges,
             now: self.multi_clock.elapsed(),
@@ -824,12 +1172,15 @@ impl Host {
                 Rgb([14, 21, 29]),
             ))
         });
+        let needs_previews = self.needs_previews();
         let mut warnings = Vec::new();
         for (slot, projection) in self.slots.iter_mut().zip(&mut projections) {
             appearance::apply_user_titles(slot, &self.actions);
-            display.editor_children(slot, &mut warnings)?;
-            if slot.controller == "Encoder" {
-                slot.software_icon = display.encoder_icon(slot)?;
+            if needs_previews {
+                display.editor_children(slot, &mut warnings)?;
+                if slot.controller == "Encoder" {
+                    slot.software_icon = display.encoder_icon(slot)?;
+                }
             }
             if slot.controller == "Encoder" && !self.model.capabilities().strip {
                 // Studio has editor icons but no physical encoder LCD.
@@ -837,9 +1188,11 @@ impl Host {
                 warnings.append(&mut slot.display_warnings);
                 continue;
             }
-            let software = display.picture(slot, &mut warnings)?;
-            slot.preview = display_targets::png(&software)?;
             let physical = if let Some(projected) = projection {
+                if needs_previews {
+                    let software = display.picture(slot, &mut warnings)?;
+                    slot.preview = display_targets::png(&software)?;
+                }
                 appearance::apply_user_titles(projected, &self.actions);
                 display_targets::Display {
                     hardware_plane: true,
@@ -847,6 +1200,10 @@ impl Host {
                 }
                 .picture(projected, &mut Vec::new())?
             } else {
+                let software = display.picture(slot, &mut warnings)?;
+                if needs_previews {
+                    slot.preview = display_targets::png(&software)?;
+                }
                 software
             };
             if slot.controller == "Encoder" && self.model.capabilities().strip {
@@ -893,11 +1250,18 @@ impl Host {
                     .any(|s| s.controller == "Keypad" && s.index == index)
                     && self.model.capabilities().key_images
                 {
-                    let image = self.renderer.key("", None).resize_exact(
-                        self.model.key_width(),
-                        self.model.key_height(),
-                        image::imageops::FilterType::Lanczos3,
-                    );
+                    let image = self.renderer.key("", None);
+                    let image = if image.width() == self.model.key_width()
+                        && image.height() == self.model.key_height()
+                    {
+                        image
+                    } else {
+                        image.resize_exact(
+                            self.model.key_width(),
+                            self.model.key_height(),
+                            image::imageops::FilterType::Lanczos3,
+                        )
+                    };
                     let _ = hardware.send(Draw::Key(index, image));
                 }
             }
@@ -919,12 +1283,13 @@ impl Host {
             let signature = hasher.finish();
             if self.saver.normal_signature != Some(signature) && !self.saver.active {
                 self.saver.activity = self.multi_clock.elapsed();
-                self.multi_notify.notify_one();
             }
             self.saver.normal_signature = Some(signature);
         }
         self.render_saver()?;
-        if let Some(redraw) = &self.redraw {
+        if self.editor_visible
+            && let Some(redraw) = &self.redraw
+        {
             redraw();
         }
         Ok(())
@@ -962,7 +1327,7 @@ impl Host {
             )?;
         }
         self.editable()?;
-        self.sync_visible();
+        self.sync_all_devices();
         let title = action.raw["States"][0]["Title"]
             .as_str()
             .unwrap_or("")
@@ -1022,6 +1387,8 @@ impl Host {
         };
         if let Some(plugin) = self.plugins.iter().find(|p| p.id == action.plugin) {
             slot.background = state_image(&plugin.root, &slot.states, 0);
+            slot.raw["Plugin"] =
+                json!({"UUID":plugin.id,"Name":plugin.name,"Version":plugin.manifest["Version"]});
         }
         if multiaction::container(uuid) {
             slot.raw = json!({"Actions":[{"Actions":[]},{"Actions":[]}]});
@@ -1035,8 +1402,9 @@ impl Host {
         if uuid == multiaction::DELAY {
             slot.settings = json!({"delay":1000});
         }
-        self.library.place(slot)?;
-        self.refresh_page()
+        let mut next = self.library.clone();
+        next.place(slot)?;
+        self.commit_library_change(next, None, true)
     }
     fn remember_removed(&mut self, context: &str, action: &str) {
         self.trigger_descriptions.remove(context);
@@ -1321,6 +1689,7 @@ impl Host {
         let worker = self
             .system_actions
             .get_or_insert_with(crate::system_actions::Worker::new);
+        worker.clipboard_preferences = self.clipboard_restore;
         worker.submit(&slot.context, plan)?;
         self.system_status = format!("{} queued", slot.name);
         if slot.uuid == crate::system_actions::HOTKEY_SWITCH
@@ -1337,16 +1706,27 @@ impl Host {
             .map(|worker| worker.drain())
             .unwrap_or_default();
         for report in reports {
-            let owner = self.context_device(&report.context);
-            if report.prepared_keyboard && owner.is_none() {
-                continue;
-            }
-            let device = owner.unwrap_or_else(|| self.device.clone());
-            let _ = self.with_device(&device, |host| {
-                host.system_action_report(report);
-                Ok(())
-            });
+            self.route_system_action_report(report);
         }
+    }
+    fn route_system_action_report(&mut self, report: crate::system_actions::Report) {
+        let owner = self.context_device(&report.context);
+        if report.prepared_keyboard && owner.is_none() {
+            let ok = report.result.is_ok();
+            for device in self.device_ids() {
+                let _ = self.with_device(&device, |host| {
+                    host.multi_keyboard_prepared(ok);
+                    host.trigger_keyboard_prepared(ok);
+                    Ok(())
+                });
+            }
+            return;
+        }
+        let device = owner.unwrap_or_else(|| self.device.clone());
+        let _ = self.with_device(&device, |host| {
+            host.system_action_report(report);
+            Ok(())
+        });
     }
     fn system_action_report(&mut self, report: crate::system_actions::Report) {
         if report.prepared_keyboard {
@@ -1507,7 +1887,7 @@ impl Host {
         }
         let event = message["event"].as_str().context("Missing event")?;
         let context = message["context"].as_str().unwrap_or("");
-        let payload = message.get("payload").cloned().unwrap_or(json!({}));
+        let payload = sdk_payload(event, &message)?;
         if event == "switchToProfile" {
             return self.plugin_switch_profile(plugin_index, &message);
         }
@@ -1537,8 +1917,7 @@ impl Host {
             if !payload.is_object() {
                 bail!("Global settings must be an object");
             }
-            self.globals.insert(plugin.id.clone(), payload);
-            self.persist()?;
+            self.persist_global_settings(plugin_index, payload)?;
             self.notify_global_settings(plugin_index, None, false);
             return Ok(());
         }
@@ -1600,10 +1979,7 @@ impl Host {
             if !payload.is_object() {
                 bail!("Settings must be an object");
             }
-            let mut slot = original;
-            slot.settings = payload;
-            self.store_slot(slot.clone());
-            self.persist()?;
+            let slot = self.persist_action_settings(original, payload)?;
             self.notify_inspectors(context, self.settings_event(&slot, None), None);
             return Ok(());
         }
@@ -1633,19 +2009,41 @@ impl Host {
                 let object = payload.as_object().context("Feedback must be an object")?;
                 for (key, value) in object {
                     display::merge_feedback(&mut slot.feedback[key], value);
-                    slot.image_cache.remove(key);
+                    slot.image_cache.remove(&display::feedback_cache_key(key));
                 }
             }
             "setFeedbackLayout" => {
-                let layout = payload["layout"].as_str().context("Missing layout")?;
-                let definition = if slot.controller == "Encoder" && !slot.model.capabilities().strip
-                {
-                    None
-                } else {
-                    Some(display::load_layout(Some(&root), layout)?)
-                };
-                slot.layout = layout.into();
-                slot.layout_cache = definition;
+                let screened = slot.controller != "Encoder" || slot.model.capabilities().strip;
+                match &payload["layout"] {
+                    Value::String(name) => {
+                        let definition = if screened {
+                            Some(display::load_layout(Some(&root), name)?)
+                        } else {
+                            None
+                        };
+                        slot.layout = name.clone();
+                        slot.layout_cache = definition;
+                    }
+                    definition @ Value::Object(_) => {
+                        // Shipped plugins also send inline layouts. Keep them in
+                        // the runtime cache, retaining the saved named fallback.
+                        anyhow::ensure!(
+                            serde_json::to_vec(definition)?.len() <= 1024 * 1024,
+                            "Layout JSON exceeds 1 MiB"
+                        );
+                        if screened {
+                            let mut definition = definition.clone();
+                            if slot.controller == "Neo" && definition.get("controller").is_none() {
+                                definition["controller"] = json!("Neo");
+                            }
+                            crate::layout::validate(&definition)?;
+                            slot.layout_cache = Some(definition);
+                        } else {
+                            slot.layout_cache = None;
+                        }
+                    }
+                    _ => bail!("Layout must be a name, path or object"),
+                }
                 slot.image_cache.clear();
             }
             _ => {
@@ -1655,7 +2053,13 @@ impl Host {
         if replacement.controller == "Neo"
             || (replacement.controller == "Encoder" && replacement.model.capabilities().strip)
         {
-            display::dial_image(&self.renderer, &mut replacement, Some(&root), &self.actions)?;
+            display::dial_image(
+                &self.renderer,
+                &mut replacement,
+                Some(&root),
+                &self.actions,
+                &self.font_preferences,
+            )?;
         }
         self.store_slot(replacement);
         if active {
@@ -1666,6 +2070,17 @@ impl Host {
     }
 }
 
+fn sdk_payload(event: &str, message: &Value) -> Result<Value> {
+    let payload = message.get("payload").unwrap_or(&Value::Null);
+    if matches!(event, "setSettings" | "setGlobalSettings" | "setFeedback") {
+        anyhow::ensure!(
+            serde_json::to_vec(payload)?.len() <= 512 * 1024,
+            "SDK payload exceeds 512 KiB"
+        );
+    }
+    Ok(message.get("payload").cloned().unwrap_or_else(|| json!({})))
+}
+
 fn safe_file(root: &Path, path: &str) -> Result<PathBuf> {
     let root = root.canonicalize()?;
     let file = root.join(path).canonicalize()?;
@@ -1674,8 +2089,50 @@ fn safe_file(root: &Path, path: &str) -> Result<PathBuf> {
     }
     Ok(file)
 }
+fn inline_svg(source: &str) -> Option<&str> {
+    let text = source.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    text.starts_with('<').then_some(text)
+}
+fn open_plugin_image(root: &Path, source: &str) -> Result<File> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+    let root = root.canonicalize()?;
+    let mut directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&root)?;
+    let path = root.join(source).canonicalize()?;
+    let mut components = path
+        .strip_prefix(&root)
+        .context("Plugin image escapes its directory")?
+        .components()
+        .peekable();
+    anyhow::ensure!(components.peek().is_some(), "Image is not a regular file");
+    while let Some(component) = components.next() {
+        let name = std::ffi::CString::new(component.as_os_str().as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW;
+        if components.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("Open plugin image");
+        }
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    anyhow::ensure!(
+        directory.metadata()?.is_file(),
+        "Image is not a regular file"
+    );
+    Ok(directory)
+}
 fn image_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
-    let data = if source.starts_with("data:image/") {
+    let data = if let Some(svg) = inline_svg(source) {
+        anyhow::ensure!(source.len() <= 8 * 1024 * 1024, "Image exceeds 8 MiB");
+        svg.as_bytes().to_vec()
+    } else if source.starts_with("data:image/") {
         let (header, content) = source.split_once(',').context("Invalid image URL")?;
         if content.len() > 12 * 1024 * 1024 {
             bail!("Encoded image exceeds 12 MiB");
@@ -1686,11 +2143,10 @@ fn image_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
             percent_encoding::percent_decode_str(content).collect::<Vec<_>>()
         }
     } else {
-        let path = safe_file(root, source)?;
-        if fs::metadata(&path)?.len() > 8 * 1024 * 1024 {
-            bail!("Image exceeds 8 MiB");
-        }
-        fs::read(path)?
+        let file = open_plugin_image(root, source)?;
+        let mut bytes = Vec::new();
+        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        bytes
     };
     if data.len() > 8 * 1024 * 1024 {
         bail!("Image exceeds 8 MiB");
@@ -1698,7 +2154,8 @@ fn image_bytes(root: &Path, source: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 fn decode_image_bytes(data: &[u8], source: &str) -> Result<DynamicImage> {
-    let svg = source.starts_with("data:image/svg+xml")
+    let svg = inline_svg(source).is_some()
+        || source.starts_with("data:image/svg+xml")
         || source.ends_with(".svg")
         || std::str::from_utf8(&data[..data.len().min(512)])
             .is_ok_and(|text| text.contains("<svg"));
@@ -1715,27 +2172,65 @@ fn state_image(root: &Path, states: &Value, state: u64) -> Option<DynamicImage> 
         .find_map(|suffix| load_image(root, &format!("{image}{suffix}")).ok())
 }
 
+fn plugin_socket_origin(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(axum::http::header::ORIGIN).iter();
+    let Some(origin) = values.next() else {
+        return true;
+    };
+    values.next().is_none()
+        && origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.strip_prefix("deckforge-plugin://"))
+            .and_then(|host| host.strip_suffix(".localhost"))
+            .is_some_and(|label| {
+                label.len() == 32 && label.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
 async fn root(
     State(state): State<Shared>,
+    headers: HeaderMap,
     upgrade: std::result::Result<
         WebSocketUpgrade,
         axum::extract::ws::rejection::WebSocketUpgradeRejection,
     >,
 ) -> Response {
     if let Ok(upgrade) = upgrade {
+        if !plugin_socket_origin(&headers) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Ok(permit) = state
+            .lock()
+            .unwrap()
+            .pending_sockets
+            .clone()
+            .try_acquire_owned()
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         return upgrade
             .max_message_size(12 * 1024 * 1024)
-            .on_upgrade(move |socket| socket_session(socket, state));
+            .on_upgrade(move |socket| socket_session(socket, state, permit));
     }
-    let host = state.lock().unwrap();
-    if !host.diagnostics {
+    if !state.lock().unwrap().diagnostics {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let token = host.token.clone();
-    Html(include_str!("ui.html").replace("__TOKEN__", &token)).into_response()
+    (
+        [
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "frame-ancestors 'none'",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        Html(include_str!("ui.html")),
+    )
+        .into_response()
 }
 fn slot_snapshot(host: &Host, s: &Slot) -> Value {
-    json!({"appearance":appearance::snapshot(s,&host.actions),"state_count":appearance::count(s,&host.actions),"plugin_disabled":host.action_plugin_disabled(&s.uuid),"available":host.actions.iter().any(|a|a.uuid==s.uuid)&&!host.action_plugin_disabled(&s.uuid),"pinned":s.pinned,"pin_excluded_pages":library::pin_exclusions(s),"context":s.context,"controller":s.controller,"index":s.index,"uuid":s.uuid,"name":host.presented_slot_name(s),"state_names":host.state_names(s),"settings":s.settings,"resources":s.resources.clone().unwrap_or_default(),"title":s.title,"state":s.state,"feedback":s.feedback,"layout":s.layout,"preview":s.preview,"software_icon":s.software_icon,"raw":s.raw,
+    json!({"appearance":appearance::snapshot(s,&host.actions,&host.font_preferences),"state_count":appearance::count(s,&host.actions),"plugin_disabled":host.action_plugin_disabled(&s.uuid),"available":host.actions.iter().any(|a|a.uuid==s.uuid)&&!host.action_plugin_disabled(&s.uuid),"pinned":s.pinned,"pin_excluded_pages":library::pin_exclusions(s),"context":s.context,"controller":s.controller,"index":s.index,"uuid":s.uuid,"name":host.presented_slot_name(s),"state_names":host.state_names(s),"settings":s.settings,"resources":s.resources.clone().unwrap_or_default(),"title":s.title,"state":s.state,"feedback":s.feedback,"layout":s.layout,"preview":s.preview,"software_icon":s.software_icon,"raw":s.raw,
         "trigger_description":host.trigger_description(s),
         "application_running":host.application_artwork.get(&s.context).filter(|a|a.settings==s.settings && s.uuid==crate::system_app::UUID).and_then(|a|a.running),
         "command_run":if s.uuid == crate::system_command::UUID {host.system_actions.as_ref().and_then(|worker|worker.command_results.summary(&s.context))} else {None},
@@ -1800,6 +2295,9 @@ fn snapshot(host: &Host) -> Value {
         "multi_action_feedback":!host.suppress_multi_feedback,"marketplace":host.marketplace,"plugin_language":host.language_snapshot(),"reference_app":host.reference_app,"inspectors":host.inspectors.values().map(|i|json!({"context":i.context,"plugin":host.plugins[i.plugin].id,"connected":i.sender.is_some()})).collect::<Vec<_>>(),
         "actions":host.actions.iter().map(|action|action_snapshot(host,action)).collect::<Vec<_>>(),
         "logs":host.logs,"application_monitor":{"enabled":host.application_monitor.is_some(),"error":host.application_error},"plugins":host.plugins.iter().map(|p|host.plugin_snapshot(p)).collect::<Vec<_>>()});
+    value["clipboard_restore"] = json!(host.clipboard_restore);
+    value["font_preferences"] = json!(host.font_preferences);
+    value["pending_icon_pack_review"] = json!(host.pending_icon_pack_review);
     value["typing_status"] = serde_json::to_value(
         host.system_actions
             .as_ref()
@@ -1826,8 +2324,16 @@ fn snapshot(host: &Host) -> Value {
     value["encoder_background_tiles"] = json!(host.encoder_background_tiles());
     value
 }
-async fn dashboard(State(state): State<Shared>) -> Json<Value> {
-    Json(snapshot(&state.lock().unwrap()))
+async fn dashboard(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let host = state.lock().unwrap();
+    if !authorize(&headers, &host) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(snapshot(&host)),
+    )
+        .into_response()
 }
 fn authorize(headers: &HeaderMap, host: &Host) -> bool {
     headers
@@ -1843,16 +2349,9 @@ async fn control(
     if !authorize(&headers, &state.lock().unwrap()) {
         return (StatusCode::FORBIDDEN, "Invalid editor token").into_response();
     }
-    let result = if matches!(
-        request["command"].as_str(),
-        Some("screensaver" | "appearance" | "plugin_update_apply" | "plugin_update_cancel")
-    ) {
-        tokio::task::spawn_blocking(move || Controller { shared: state }.command(request))
-            .await
-            .unwrap_or_else(|error| Err(anyhow::anyhow!("Image loader failed: {error}")))
-    } else {
-        apply_control(&mut state.lock().unwrap(), request)
-    };
+    let result = tokio::task::spawn_blocking(move || Controller { shared: state }.command(request))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("Control command failed: {error}")));
     match result {
         Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(e) => (
@@ -1904,10 +2403,19 @@ fn apply_control(host: &mut Host, r: Value) -> Result<()> {
             | "plugin_rollback_apply"
             | "plugin_enabled"
     );
-    let installing = command == "install_plugin";
-    let plugin_count = host.plugins.len();
+    let configuration = |host: &Host| {
+        (
+            host.device_ids(),
+            host.plugins
+                .iter()
+                .map(|plugin| (plugin.root.clone(), plugin.registration.clone()))
+                .collect::<Vec<_>>(),
+            host.disabled_plugins.clone(),
+        )
+    };
+    let previous = barrier.then(|| configuration(host));
     let result = apply_control_inner(host, r);
-    if barrier && (!installing || result.is_ok() || host.plugins.len() != plugin_count) {
+    if previous.is_some_and(|previous| result.is_ok() || previous != configuration(host)) {
         host.history.clear("Device or plugin configuration changed");
     }
     result
@@ -1945,6 +2453,7 @@ fn apply_control_inner(host: &mut Host, r: Value) -> Result<()> {
             | "plugin_setup"
             | "plugin_language"
             | "multi_action_feedback"
+            | "clipboard_restore"
             | "plugin_enabled"
             | "uninstall_plugin"
             | "plugin_update_apply"
@@ -2035,6 +2544,7 @@ fn apply_control_local(host: &mut Host, r: Value) -> Result<()> {
                 | "slot_import"
                 | "slot_export"
                 | "child_paste"
+                | "child_transfer"
         )
     ) {
         return host.transfer_command(&r);
@@ -2126,10 +2636,11 @@ fn apply_control_local(host: &mut Host, r: Value) -> Result<()> {
                 .position(|s| s.context == r["context"])
                 .context("Unknown context")?;
             host.editable()?;
-            host.sync_visible();
+            host.sync_all_devices();
             let context = host.slots[index].context.clone();
-            host.library.remove(&context);
-            host.refresh_page()
+            let mut next = host.library.clone();
+            next.remove(&context);
+            host.commit_library_change(next, None, true)
         }
         "appearance" => appearance::legacy(host, &r),
         "import_profile" => host.import_profile(Path::new(
@@ -2158,6 +2669,7 @@ fn apply_control_local(host: &mut Host, r: Value) -> Result<()> {
         "plugin_applications" => host.save_application_mappings(&r),
         "plugin_language" => host.save_plugin_language(&r),
         "multi_action_feedback" => host.save_multi_feedback(&r),
+        "clipboard_restore" => host.save_clipboard_restore(&r),
         "plugin_enabled" => host.set_plugin_enabled(&r),
         "uninstall_plugin" => host.uninstall_plugin(&r),
         "plugin_update_apply" => host.apply_plugin_update(&r),
@@ -2167,65 +2679,29 @@ fn apply_control_local(host: &mut Host, r: Value) -> Result<()> {
             Ok(())
         }
         "install_plugin" => {
-            let state_dir = host
-                .state_path
-                .parent()
-                .context("Missing state directory")?
-                .to_owned();
             let source = Path::new(
                 r["path"]
                     .as_str()
                     .context("Plugin package or folder path missing")?,
             );
-            let installed = if source.is_dir() {
-                source.canonicalize()?
+            if source.is_dir() {
+                host.install_validated_plugin(source, false)?;
             } else {
-                crate::package::install_with_reference(
+                let state_dir = host
+                    .state_path
+                    .parent()
+                    .context("Missing state directory")?;
+                let stage = tempfile::Builder::new()
+                    .prefix(".plugin-install-")
+                    .tempdir_in(state_dir)?;
+                let prepared = crate::package::install_with_reference(
                     source,
-                    &state_dir.join("plugins"),
+                    stage.path(),
                     host.reference_app.as_deref(),
-                )?
-            };
-            let (mut plugins, actions) =
-                load_plugins(vec![installed.clone()], host.reference_app.as_deref())?;
-            if host.plugins.iter().any(|p| p.id == plugins[0].id) {
-                bail!(
-                    "Package installed at {}, but this plugin is already loaded",
-                    installed.display()
-                );
+                )?;
+                host.install_validated_plugin(&prepared, true)?;
             }
-            if actions
-                .iter()
-                .any(|incoming| host.actions.iter().any(|a| a.uuid == incoming.uuid))
-            {
-                bail!("Plugin declares an action UUID already owned by another installed plugin");
-            }
-            if host.disabled_plugins.contains(&plugins[0].root) {
-                plugins[0].runtime.status = "disabled";
-            }
-            if host.plugin_enabled(&plugins[0])
-                && !plugins[0].runtime.load_failed
-                && let Err(error) = launch_plugin(
-                    &mut plugins[0],
-                    &host.registration_devices(),
-                    host.port,
-                    &state_dir,
-                    host.language,
-                )
-            {
-                host.log(format!(
-                    "Installed {}, but could not launch it: {error:#}",
-                    installed.display()
-                ));
-            }
-            host.plugins.extend(plugins);
-            host.actions.extend(actions);
-            host.refresh_localizations();
-            host.refresh_previous_plugins();
-            for device in host.device_ids() {
-                host.with_device(&device, |host| host.install_bundled_profiles(true))?;
-            }
-            host.persist()
+            Ok(())
         }
         "device_event" => {
             if !host.simulate || !host.diagnostics {
@@ -2381,32 +2857,33 @@ fn apply_control_local(host: &mut Host, r: Value) -> Result<()> {
         "settings" | "settings_patch" => {
             host.editable()?;
             let context = r["context"].as_str().context("Missing context")?;
-            let mut slot = host
+            let slot = host
                 .visible_slot(context)
                 .cloned()
                 .context("Unknown context")?;
             if !r["settings"].is_object() {
                 bail!("Settings must be an object");
             }
-            slot.settings = if r["command"] == "settings_patch" {
+            let settings = if r["command"] == "settings_patch" {
                 settings::patch(&slot.settings, &r["base"], &r["settings"])?
             } else {
                 r["settings"].clone()
             };
-            if slot.uuid == crate::system_actions::HOTKEY
+            let slot = host.persist_action_settings(slot, settings)?;
+            let cleanup = if slot.uuid == crate::system_actions::HOTKEY
                 && let Some(worker) = &host.system_actions
             {
                 worker.submit(
                     context,
                     crate::system_actions::Plan::CancelDials(HashSet::from([context.to_owned()])),
-                )?;
-            }
+                )
+            } else {
+                Ok(())
+            };
             host.open_app_holds.remove(context);
-            host.store_slot(slot.clone());
-            host.persist()?;
             host.emit(&slot, "didReceiveSettings", json!({}));
             host.notify_inspectors(&slot.context, host.settings_event(&slot, None), None);
-            Ok(())
+            cleanup.context("Settings saved, but pending shortcut cancellation failed")
         }
 
         _ => bail!("Unknown command"),
@@ -2417,12 +2894,19 @@ enum Client {
     Plugin { launch: String, session: String },
     Inspector(String),
 }
-async fn socket_session(socket: WebSocket, state: Shared) {
+async fn socket_session(
+    socket: WebSocket,
+    state: Shared,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (sink, mut stream) = socket.split();
     let registration = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
     let Some(Ok(Message::Text(text))) = registration.ok().flatten() else {
         return;
     };
+    if text.len() > 4096 {
+        return;
+    }
     let Ok(frame) = serde_json::from_str::<Value>(&text) else {
         return;
     };
@@ -2445,6 +2929,7 @@ async fn socket_session(socket: WebSocket, state: Shared) {
             host.plugins[index].runtime.session = Some(session.clone());
             host.plugins[index].runtime.output_drain = Some(drain.clone());
             host.plugins[index].runtime.status = "connected";
+            host.plugins[index].runtime.connected_at = Some(std::time::Instant::now());
             host.plugins[index].runtime.error = None;
             host.hydrate_resources();
             let id = host.plugins[index].id.clone();
@@ -2508,6 +2993,7 @@ async fn socket_session(socket: WebSocket, state: Shared) {
             return;
         }
     };
+    drop(permit);
     // The writer never takes Host's mutex. Disabling/restarting may hold that
     // mutex while waiting for queued cleanup frames to leave this channel.
     let (controls, control_rx) = mpsc::channel(16);
@@ -2593,7 +3079,7 @@ fn launch_plugin(
             } else {
                 "plugin"
             },
-            plugin.registration
+            uuid::Uuid::new_v4()
         )));
         launch_plugin_process(plugin, devices, port, state_dir, entry, language)
     })();
@@ -2606,6 +3092,88 @@ fn launch_plugin(
 fn registration_info(plugin: &Plugin, devices: &[Value], language: &str) -> Value {
     json!({"application":{"font":"DejaVu Sans","language":language,"platform":"linux","platformVersion":std::env::consts::OS,"version":"7.6.0"},"plugin":{"uuid":plugin.id,"version":plugin.manifest["Version"]},"devicePixelRatio":1,"colors":{"buttonMouseOverBackgroundColor":"#303030","buttonPressedBackgroundColor":"#303030","buttonPressedBorderColor":"#505050","buttonPressedTextColor":"#ffffff","highlightColor":"#4bd3b0"},"devices":devices})
 }
+fn private_state_directory(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "State directory must be a real directory"
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn private_log(path: &Path) -> Result<File> {
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+fn diagnostics_token(directory: &Path, diagnostics: bool) -> Result<String> {
+    let token = uuid::Uuid::new_v4().to_string();
+    if diagnostics {
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        writeln!(file, "{token}")?;
+        file.persist(directory.join("diagnostics.token"))?;
+    }
+    Ok(token)
+}
+
+type LaunchRequest = (Command, std::sync::mpsc::SyncSender<std::io::Result<Child>>);
+
+fn spawn_supervised(command: Command) -> Result<Child> {
+    // Linux delivers the parent-death signal when the spawning thread exits.
+    // A process-lifetime launcher keeps children independent of temporary
+    // editor requests and Tokio's idle blocking-worker retirement.
+    static LAUNCHER: std::sync::OnceLock<std::sync::mpsc::SyncSender<LaunchRequest>> =
+        std::sync::OnceLock::new();
+    let launcher = if let Some(launcher) = LAUNCHER.get() {
+        launcher
+    } else {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<LaunchRequest>(0);
+        std::thread::Builder::new()
+            .name("plugin-launcher".into())
+            .spawn(move || {
+                while let Ok((mut command, reply)) = receiver.recv() {
+                    supervise_child(&mut command);
+                    if let Err(std::sync::mpsc::SendError(Ok(child))) = reply.send(command.spawn())
+                    {
+                        stop_child(&mut Some(child));
+                    }
+                }
+            })?;
+        LAUNCHER.get_or_init(|| sender)
+    };
+    let (reply, response) = std::sync::mpsc::sync_channel(1);
+    launcher
+        .send((command, reply))
+        .map_err(|_| anyhow::anyhow!("Plugin launcher stopped"))?;
+    Ok(response.recv().context("Plugin launcher did not reply")??)
+}
+
+fn supervise_child(command: &mut Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // Only async-signal-safe operations may run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_webview(
     path: &Path,
@@ -2617,8 +3185,12 @@ fn spawn_webview(
     action_info: Option<&Value>,
     visible: bool,
     state_dir: &Path,
+    log_path: Option<&Path>,
 ) -> Result<Child> {
-    let log = File::create(state_dir.join(format!("webview-{uuid}.log")))?;
+    let log_path = log_path
+        .map(Path::to_owned)
+        .unwrap_or_else(|| state_dir.join(format!("webview-{}.log", uuid::Uuid::new_v4())));
+    let log = private_log(&log_path)?;
     // Re-execute this exact Linux binary, even if installation replaced its path
     // while the desktop was running. Helpers must match the host's protocol.
     let mut command = Command::new("/proc/self/exe");
@@ -2630,24 +3202,30 @@ fn spawn_webview(
         .arg(root)
         .arg("--port")
         .arg(port.to_string())
-        .arg("--uuid")
-        .arg(uuid)
         .arg("--register-event")
         .arg(event)
-        .arg("--info")
-        .arg(info.to_string());
-    if let Some(action) = action_info {
-        command.arg("--action-info").arg(action.to_string());
-    }
+        .arg("--config-stdin");
     if visible {
         command.arg("--visible");
     }
+    let config = serde_json::to_vec(&crate::webview::RegistrationConfig {
+        uuid: uuid.to_owned(),
+        info: info.to_string(),
+        action_info: action_info.map(Value::to_string),
+    })?;
+    anyhow::ensure!(
+        config.len() <= crate::webview::MAX_REGISTRATION_CONFIG,
+        "Webview config exceeds its size limit"
+    );
+    let mut input = tempfile::tempfile_in(state_dir)?;
+    input.write_all(&config)?;
+    input.rewind()?;
     command
         .current_dir(path.parent().context("HTML document has no directory")?)
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(input))
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
-    Ok(command.spawn()?)
+    spawn_supervised(command)
 }
 fn launch_plugin_process(
     plugin: &mut Plugin,
@@ -2671,6 +3249,7 @@ fn launch_plugin_process(
                 None,
                 false,
                 state_dir,
+                plugin.runtime.log_path.as_deref(),
             )?);
         }
         crate::plugin_entry::Kind::Node | crate::plugin_entry::Kind::Native => {
@@ -2703,25 +3282,29 @@ fn launch_plugin_process(
                 command.env("DECKFORGE_PLUGIN_DATA", data.canonicalize()?);
                 command
             };
-            let log = File::create(state_dir.join(format!("plugin-{}.log", plugin.registration)))?;
-            plugin.child = Some(
-                command
-                    .args([
-                        "-port",
-                        &port.to_string(),
-                        "-pluginUUID",
-                        &plugin.registration,
-                        "-registerEvent",
-                        "registerPlugin",
-                        "-info",
-                        &info.to_string(),
-                    ])
-                    .current_dir(&plugin.root)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(log.try_clone()?))
-                    .stderr(Stdio::from(log))
-                    .spawn()?,
-            );
+            let log = private_log(
+                plugin
+                    .runtime
+                    .log_path
+                    .as_deref()
+                    .context("Plugin log path missing")?,
+            )?;
+            command
+                .args([
+                    "-port",
+                    &port.to_string(),
+                    "-pluginUUID",
+                    &plugin.registration,
+                    "-registerEvent",
+                    "registerPlugin",
+                    "-info",
+                    &info.to_string(),
+                ])
+                .current_dir(&plugin.root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log));
+            plugin.child = Some(spawn_supervised(command)?);
         }
     }
     Ok(())
@@ -2766,11 +3349,13 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         seconds,
     } = options;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    fs::create_dir_all(&state_dir)?;
+    private_state_directory(&state_dir)?;
     let session_lock = File::create(state_dir.join("session.lock"))?;
     session_lock
         .try_lock()
         .context("Another host is using this state directory")?;
+    automatic_backups::startup(&state_dir)
+        .context("Could not protect saved profiles before startup; existing state preserved")?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .context("Editor port is in use; choose another --port")?;
@@ -3019,6 +3604,7 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         wheels: wheel::Runtime::default(),
         key_image_cache: Default::default(),
         key_images: Default::default(),
+        pending_icon_pack_review: None,
         folder_exit: None,
         folder_back_holds: HashMap::new(),
         virtual_suppressed: HashSet::new(),
@@ -3041,6 +3627,7 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         profile_assets: HashMap::new(),
         controller_backgrounds: controller_background::Runtime::default(),
         diagnostics,
+        editor_visible: embedded.as_ref().is_none_or(|e| e.editor_visible),
         running: true,
         inspectors: HashMap::new(),
         port,
@@ -3054,6 +3641,11 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         smart: smart_profiles::Runtime::default(),
         disabled_plugins: saved.disabled_plugins,
         suppress_multi_feedback: saved.suppress_multi_feedback,
+        clipboard_restore: saved.clipboard_restore.validate()?,
+        font_preferences: {
+            saved.font_preferences.validate()?;
+            saved.font_preferences
+        },
         plugin_language,
         language,
         localizations: HashMap::new(),
@@ -3065,7 +3657,12 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         hardware: None,
         device,
         firmware,
-        token: uuid::Uuid::new_v4().to_string(),
+        inspector_logs: HashMap::new(),
+        process_runtime: Some(tokio::runtime::Handle::current()),
+        retiring_plugins: HashMap::new(),
+        pending_plugin_launches: HashSet::new(),
+        token: diagnostics_token(&state_dir, diagnostics)?,
+        pending_sockets: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SOCKETS)),
         state_path,
         logs: Vec::new(),
         simulate,
@@ -3213,6 +3810,7 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
         host.firmware
     ));
     let shared = Arc::new(Mutex::new(host));
+    let automatic_task = automatic_backups::start_worker(&shared);
     let mut embedded_stop = if let Some(channels) = embedded {
         if channels
             .ready
@@ -3308,7 +3906,11 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
                             .chain(host.triggers.logic.next_due())
                             .chain(host.wheels.next_due())
                             .chain(host.next_folder_exit())
-                            .chain(host.key_images.next_due())
+                            .chain(
+                                (!host.saver.active || host.needs_previews())
+                                    .then(|| host.key_images.next_due())
+                                    .flatten(),
+                            )
                             .chain(host.next_feedback())
                             .chain(host.next_brightness())
                             .chain(host.next_open_app())
@@ -3367,7 +3969,14 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
     let stop_shared = shared.clone();
     let stop = async move {
         stop.await;
-        stop_plugins(&mut stop_shared.lock().unwrap());
+        let retirements = {
+            let mut host = stop_shared.lock().unwrap();
+            stop_plugins(&mut host);
+            std::mem::take(&mut host.retiring_plugins)
+        };
+        for retirement in retirements.into_values() {
+            let _ = retirement.await;
+        }
     };
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(stop)
@@ -3393,6 +4002,7 @@ async fn run(options: HostOptions, embedded: Option<EmbeddedChannels>) -> Result
     }
     event_task.abort();
     monitor_task.abort();
+    automatic_task.abort();
     multi_task.abort();
     result?;
     Ok(())
@@ -3441,20 +4051,20 @@ fn stop_plugins(host: &mut Host) {
     if let Some(redraw) = &host.redraw {
         redraw();
     }
-    let mut incomplete_drains = Vec::new();
-    for plugin in &mut host.plugins {
+    host.pending_plugin_launches.clear();
+    host.plugins.iter_mut().for_each(|plugin| {
         plugin.runtime.session = None;
         plugin.runtime.status = "stopped";
-        if !plugin.drain_output() {
-            incomplete_drains.push(plugin.id.clone());
+        plugin.sender = None;
+        if let Some(retirement) = retire_child(
+            plugin.child.take(),
+            plugin.runtime.output_drain.take(),
+            host.process_runtime.as_ref(),
+        ) {
+            host.retiring_plugins
+                .insert(plugin.root.clone(), retirement);
         }
-        stop_child(&mut plugin.child);
-    }
-    for id in incomplete_drains {
-        host.log(format!(
-            "Plugin output drain failed or timed out; stopped owned child: {id}"
-        ));
-    }
+    });
 }
 
 pub(crate) fn decode_crop_svg(data: &[u8]) -> Result<DynamicImage> {
@@ -3464,6 +4074,185 @@ pub(crate) fn decode_crop_svg(data: &[u8]) -> Result<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_save_ignores_legacy_temp_symlinks_and_keeps_private_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        let unrelated = root.path().join("unrelated.txt");
+        fs::write(&unrelated, b"leave this file unchanged").unwrap();
+        let stale = host.state_path.with_extension("tmp");
+        symlink(&unrelated, &stale).unwrap();
+        host.persist().unwrap();
+        assert!(
+            fs::read(&unrelated).unwrap() == b"leave this file unchanged",
+            "Session save followed a stale temporary-file symlink"
+        );
+        assert!(
+            !fs::symlink_metadata(&host.state_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&stale)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&host.state_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(&host.state_path).unwrap()).unwrap();
+        assert_eq!(saved["model"], serde_json::to_value(host.model).unwrap());
+    }
+
+    #[test]
+    fn failed_session_publication_cleans_temporary_file_without_changing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        fs::create_dir(&host.state_path).unwrap();
+        fs::write(host.state_path.join("keep.txt"), b"unchanged").unwrap();
+        assert!(host.persist().is_err());
+        assert_eq!(
+            fs::read(host.state_path.join("keep.txt")).unwrap(),
+            b"unchanged"
+        );
+        assert!(!fs::read_dir(root.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".session-")
+        }));
+    }
+
+    #[test]
+    fn failed_sdk_settings_saves_preserve_memory_graph_and_notifications() {
+        for inspector in [false, true] {
+            for event in ["setSettings", "setGlobalSettings"] {
+                let root = tempfile::tempdir().unwrap();
+                let mut host = fixture(root.path());
+                let context = host.slots[0].context.clone();
+                let owner = host.plugins[0].id.clone();
+                host.globals.insert(owner.clone(), json!({"old":true}));
+                host.persist().unwrap();
+                let old_slot = host.slot_any(&context).unwrap().clone();
+                let saved_path = host.state_path.clone();
+                let bytes = fs::read(&saved_path).unwrap();
+                let (tx, mut events) = mpsc::unbounded_channel();
+                host.plugins[0].sender = Some(tx);
+                let (pi_tx, mut pi_events) = mpsc::unbounded_channel();
+                host.inspectors.insert(
+                    "test-pi".into(),
+                    inspectors::Inspector {
+                        setup: None,
+                        context: context.clone(),
+                        plugin: 0,
+                        child: None,
+                        sender: Some(pi_tx),
+                    },
+                );
+                host.state_path = root.path().join("blocked");
+                fs::create_dir(&host.state_path).unwrap();
+                let message = json!({"event":event,"context":context,"payload":{"changed":true}});
+                let result = if inspector {
+                    host.inspector_message("test-pi", message)
+                } else {
+                    host.plugin_message(0, message)
+                };
+                assert!(result.is_err());
+                assert_eq!(
+                    host.slot_any(&context).unwrap().settings,
+                    old_slot.settings,
+                    "{event}, inspector={inspector}"
+                );
+                assert_eq!(
+                    host.library.slot(&context).unwrap().settings,
+                    old_slot.settings
+                );
+                assert_eq!(
+                    host.globals[&owner],
+                    json!({"old":true}),
+                    "{event}, inspector={inspector}"
+                );
+                assert_eq!(fs::read(saved_path).unwrap(), bytes);
+                assert!(events.try_recv().is_err() && pi_events.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_first_global_save_and_renames_leave_no_partial_state_or_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        let owner = host.plugins[0].id.clone();
+        host.globals.remove(&owner);
+        host.persist().unwrap();
+        let original_path = host.state_path.clone();
+        let original = fs::read(&original_path).unwrap();
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(
+            host.persist_global_settings(0, json!({"new":true}))
+                .is_err()
+        );
+        assert!(!host.globals.contains_key(&owner));
+        let library = serde_json::to_value(&host.library).unwrap();
+        for (command, id) in [
+            ("profile_rename", host.library.active_profile.clone()),
+            ("page_rename", host.library.active_page.clone()),
+        ] {
+            assert!(
+                apply_control(
+                    &mut host,
+                    json!({"command":command,"id":id,"name":"Failed rename"})
+                )
+                .is_err()
+            );
+            assert_eq!(serde_json::to_value(&host.library).unwrap(), library);
+            assert!(host.history.snapshot()["undo"].is_null());
+            assert_eq!(fs::read(&original_path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn failed_nested_sdk_settings_restore_parent_raw_graph() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        host.actions.push(wheel::action());
+        host.assign("Encoder", 0, crate::action_wheel::UUID)
+            .unwrap();
+        let parent = host
+            .slots
+            .iter()
+            .find(|s| s.uuid == crate::action_wheel::UUID)
+            .unwrap()
+            .context
+            .clone();
+        host.save_wheel(&parent,json!({"Settings":{"CurrentIdx":0},"Actions":[{"UUID":"test.action","ActionID":"child","Settings":{"keep":42},"Future":73}]})).unwrap();
+        host.persist().unwrap();
+        let context = host.slot_any(&parent).unwrap().children[0][0]
+            .context
+            .clone();
+        let before = serde_json::to_value(&host.library).unwrap();
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(
+            host.plugin_message(
+                0,
+                json!({"event":"setSettings","context":context,"payload":{"changed":true}})
+            )
+            .is_err()
+        );
+        assert_eq!(serde_json::to_value(&host.library).unwrap(), before);
+        assert_eq!(
+            host.slot_any(&parent).unwrap().raw["Actions"][0]["Settings"],
+            json!({"keep":42})
+        );
+    }
+
     #[test]
     fn invalid_reference_cannot_replace_saved_compatibility_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -3538,6 +4327,203 @@ mod tests {
         );
         drop(restarted);
     }
+    #[tokio::test]
+    async fn diagnostics_auth_and_plugin_upgrade_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = fixture(temp.path());
+        host.diagnostics = true;
+        host.token = "a-private-editor-capability".into();
+        let state = Arc::new(Mutex::new(host));
+        let app = Router::new()
+            .route("/", get(root))
+            .route("/api/state", get(dashboard))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = async move {
+            let http = reqwest::Client::new();
+            let response = http.get(&base).send().await.unwrap();
+            assert_eq!(response.headers()["x-frame-options"], "DENY");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "frame-ancestors 'none'"
+            );
+            assert!(
+                !response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("a-private-editor-capability")
+            );
+            let url = format!("{base}/api/state");
+            for token in [None, Some("invalid")] {
+                let request = http.get(&url);
+                let request = if let Some(token) = token {
+                    request.header("x-deckforge-token", token)
+                } else {
+                    request
+                };
+                assert_eq!(
+                    request.send().await.unwrap().status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert_eq!(
+                http.get(&url)
+                    .header("x-deckforge-token", "a-private-editor-capability")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            let upgrade = || {
+                http.get(&base)
+                    .header("connection", "Upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            };
+            for origin in [
+                "null",
+                "https://attacker.invalid",
+                "deckforge-plugin://invalid.localhost",
+                "deckforge-plugin://12345678123456781234567812345678.localhost/path",
+            ] {
+                assert_eq!(
+                    upgrade()
+                        .header("origin", origin)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            let cap = state.lock().unwrap().pending_sockets.clone();
+            let reserved = cap
+                .clone()
+                .try_acquire_many_owned(MAX_PENDING_SOCKETS as u32)
+                .unwrap();
+            assert_eq!(
+                upgrade().send().await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            drop(reserved);
+            assert_eq!(
+                upgrade()
+                    .header(
+                        "origin",
+                        "deckforge-plugin://12345678123456781234567812345678.localhost"
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::SWITCHING_PROTOCOLS
+            );
+        };
+        requests.await;
+        server.abort();
+    }
+
+    #[test]
+    fn private_state_files_and_supervised_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("state");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        private_state_directory(&directory).unwrap();
+        assert_eq!(
+            directory.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let token = diagnostics_token(&directory, true).unwrap();
+        let path = directory.join("diagnostics.token");
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), token);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let log = directory.join("plugin.log");
+        private_log(&log).unwrap();
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let child = std::thread::spawn(move || spawn_supervised(command).unwrap())
+            .join()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        stop_child(&mut Some(child));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[test]
+    fn image_and_sdk_payload_limits_and_state_save_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("image.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(image_bytes(temp.path(), "image.fifo").is_err());
+        let oversized = temp.path().join("large");
+        File::create(&oversized)
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(image_bytes(temp.path(), "large").is_err());
+        let mut host = fixture(temp.path());
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        host.plugins[0].sender = Some(sender);
+        let slot = host.slots[0].clone();
+        for event in ["setSettings", "setGlobalSettings", "setFeedback"] {
+            assert!(host.plugin_message(0, json!({"event":event,"context":slot.context,"payload":{"value":"x".repeat(512 * 1024)}})).is_err());
+        }
+        host.actions
+            .iter_mut()
+            .find(|action| action.uuid == slot.uuid)
+            .unwrap()
+            .raw["States"] = json!([{}, {}]);
+        let mut slot = slot;
+        slot.state = u64::MAX;
+        host.store_slot(slot.clone());
+        host.state_path = temp.path().join("missing/session.json");
+        assert!(host.advance_key_state(&slot).is_err());
+        assert_eq!(host.visible_slot(&slot.context).unwrap().state, u64::MAX);
+    }
+
+    #[test]
+    fn failed_barrier_preserves_undo_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = fixture(temp.path());
+        apply_control(
+            &mut host,
+            json!({"command":"assign","uuid":"test.action","controller":"Keypad","index":1}),
+        )
+        .unwrap();
+        let history = host.history.snapshot();
+        assert!(history["undo"].is_string());
+        assert!(apply_control(&mut host, json!({"command":"device_forget"})).is_err());
+        assert_eq!(host.history.snapshot(), history);
+    }
+
+    #[test]
+    fn orphaned_keyboard_preparation_reaches_all_pending_devices() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = fixture(temp.path());
+        host.multi_preparing = true;
+        host.route_system_action_report(crate::system_actions::Report {
+            context: "unassigned-after-prepare".into(),
+            prepared_keyboard: true,
+            result: Err(anyhow::anyhow!("keyboard not available")),
+        });
+        assert!(!host.multi_preparing);
+    }
+
     pub(super) fn fixture(root: &Path) -> Host {
         let mut host = Host {
             plugin_asset_ids: HashMap::new(),
@@ -3589,6 +4575,7 @@ mod tests {
             wheels: wheel::Runtime::default(),
             key_image_cache: Default::default(),
             key_images: Default::default(),
+            pending_icon_pack_review: None,
             folder_exit: None,
             folder_back_holds: HashMap::new(),
             virtual_suppressed: HashSet::new(),
@@ -3611,6 +4598,7 @@ mod tests {
             profile_assets: HashMap::new(),
             controller_backgrounds: controller_background::Runtime::default(),
             diagnostics: false,
+            editor_visible: true,
             running: true,
             inspectors: HashMap::new(),
             port: 0,
@@ -3671,6 +4659,8 @@ mod tests {
             smart: smart_profiles::Runtime::default(),
             disabled_plugins: BTreeSet::new(),
             suppress_multi_feedback: false,
+            clipboard_restore: Default::default(),
+            font_preferences: Default::default(),
             plugin_language: "system".into(),
             language: "en",
             localizations: HashMap::new(),
@@ -3682,7 +4672,12 @@ mod tests {
             hardware: None,
             device: "test-device".into(),
             firmware: "test".into(),
+            inspector_logs: HashMap::new(),
+            process_runtime: None,
+            retiring_plugins: HashMap::new(),
+            pending_plugin_launches: HashSet::new(),
             token: "test".into(),
+            pending_sockets: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SOCKETS)),
             state_path: root.join("state.json"),
             logs: Vec::new(),
             simulate: true,
@@ -4059,7 +5054,9 @@ mod tests {
     fn failed_unregistered_inspector_is_reaped_and_its_error_is_visible() {
         let temp = tempfile::tempdir().unwrap();
         let mut host = fixture(temp.path());
-        fs::write(temp.path().join("webview-failed.log"), "callback missing").unwrap();
+        let log = temp.path().join("webview-random-log-id.log");
+        fs::write(&log, "callback missing").unwrap();
+        host.inspector_logs.insert("failed".into(), log);
         let mut child = Command::new("/bin/false").spawn().unwrap();
         child.wait().unwrap();
         host.inspectors.insert(
@@ -4319,3 +5316,9 @@ mod tests {
         host.library.validate().unwrap();
     }
 }
+
+#[cfg(test)]
+mod canvas_transactions;
+
+#[cfg(test)]
+mod container_transactions;

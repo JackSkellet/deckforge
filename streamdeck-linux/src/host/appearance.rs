@@ -150,29 +150,49 @@ fn metadata(slot: &Slot, actions: &[Action], state: u64) -> Value {
     }
     value
 }
-pub(super) fn style(slot: &Slot, actions: &[Action]) -> TitleStyle {
-    TitleStyle::from_state(&metadata(slot, actions, slot.state)).unwrap_or_default()
+fn custom_style_state(slot: &Slot, state: u64) -> Option<&Value> {
+    [state, 0].into_iter().find_map(|state| {
+        let value = slot.states.get(state as usize)?;
+        crate::global_fonts::has_style(value).then_some(value)
+    })
 }
-pub(super) fn event_style(slot: &Slot, actions: &[Action]) -> TitleStyle {
-    let mut value = style(slot, actions);
+pub(super) fn style(
+    slot: &Slot,
+    _actions: &[Action],
+    defaults: &crate::global_fonts::Preferences,
+) -> TitleStyle {
+    style_at(slot, defaults, slot.state)
+}
+fn style_at(slot: &Slot, defaults: &crate::global_fonts::Preferences, state: u64) -> TitleStyle {
+    if let Some(value) = custom_style_state(slot, state) {
+        return crate::global_fonts::materialized(value, &defaults.keys).unwrap_or_default();
+    }
+    match slot.controller.as_str() {
+        "Keypad" => defaults.keys.clone(),
+        "Encoder" => TitleStyle {
+            show_title: defaults.dials.show_title,
+            title_color: defaults.dials.title_color.clone(),
+            ..TitleStyle::default()
+        },
+        _ => TitleStyle::default(),
+    }
+}
+pub(super) fn event_style(
+    slot: &Slot,
+    actions: &[Action],
+    defaults: &crate::global_fonts::Preferences,
+) -> Value {
+    let mut value = style(slot, actions, defaults);
     if value.font_family.is_empty() {
         value.font_family = TitleStyle::default().font_family;
     }
+    let mut value = serde_json::to_value(value).expect("validated title style");
+    // OutlineThickness belongs to saved profiles, not the seven SDK fields.
+    value.as_object_mut().unwrap().remove("outlineThickness");
     value
 }
-pub(super) fn explicit_style(slot: &Slot, actions: &[Action]) -> bool {
-    let value = metadata(slot, actions, slot.state);
-    [
-        "FontFamily",
-        "FontSize",
-        "FontStyle",
-        "FontUnderline",
-        "ShowTitle",
-        "TitleAlignment",
-        "TitleColor",
-    ]
-    .iter()
-    .any(|key| value.get(*key).is_some())
+pub(super) fn explicit_style(slot: &Slot, _actions: &[Action]) -> bool {
+    custom_style_state(slot, slot.state).is_some()
 }
 fn builtin_title_owner(uuid: &str) -> bool {
     crate::system_actions::supported(uuid)
@@ -195,7 +215,11 @@ fn builtin_title_owner(uuid: &str) -> bool {
                 | "com.elgato.streamdeck.page.indicator"
         )
 }
-pub(super) fn migrate(slot: &mut Slot, actions: &[Action]) {
+pub(super) fn migrate(
+    slot: &mut Slot,
+    actions: &[Action],
+    defaults: &crate::global_fonts::Preferences,
+) {
     if (slot.title_changed || slot.image_changed) && !slot.appearances.contains_key(&slot.state) {
         let user = slot.title_changed
             && builtin_title_owner(&slot.uuid)
@@ -248,8 +272,46 @@ pub(super) fn migrate(slot: &mut Slot, actions: &[Action]) {
             }
         }
     }
+    // Native configuration styles are whole values, frozen at parse time.
+    // Existing Linux-created manifest styles remain instance defaults; their
+    // original native creation path is a separate compatibility boundary.
+    let configured = slot.raw["States"].is_array();
+    let sources = if configured {
+        slot.raw["States"].clone()
+    } else {
+        slot.states.clone()
+    };
+    if let Some(sources) = sources.as_array() {
+        for (index, source) in sources.iter().enumerate() {
+            if crate::global_fonts::has_style(source) {
+                if let Ok(style) = crate::global_fonts::materialized(source, &defaults.keys) {
+                    if let Some(state) = slot.states.get_mut(index) {
+                        let _ = style.write_state(state);
+                        for key in crate::global_fonts::STYLE_FIELDS {
+                            if let Some(value) = source.get(key) {
+                                state[key] = value.clone();
+                            }
+                        }
+                    }
+                    if !slot.raw["States"].is_array() {
+                        slot.raw["States"] = json!([]);
+                    }
+                    let raw = slot.raw["States"].as_array_mut().unwrap();
+                    raw.resize_with(raw.len().max(index + 1), || json!({}));
+                    let _ = style.write_state(&mut raw[index]);
+                    for key in crate::global_fonts::STYLE_FIELDS {
+                        if let Some(value) = source.get(key) {
+                            raw[index][key] = value.clone();
+                        }
+                    }
+                }
+            } else if configured && let Some(state) = slot.states.get_mut(index) {
+                crate::global_fonts::remove_style(state);
+            }
+        }
+    }
     for child in slot.children.iter_mut().flatten() {
-        migrate(child, actions);
+        migrate(child, actions, defaults);
     }
 }
 pub(super) fn apply_user_titles(slot: &mut Slot, actions: &[Action]) {
@@ -294,9 +356,13 @@ pub(super) fn custom_image(slot: &Slot) -> bool {
         .get(&slot.state)
         .is_some_and(|s| s.user_image.is_some() || (s.imported_image && !s.image_reset))
 }
-pub(super) fn snapshot(slot: &Slot, actions: &[Action]) -> Value {
+pub(super) fn snapshot(
+    slot: &Slot,
+    actions: &[Action],
+    defaults: &crate::global_fonts::Preferences,
+) -> Value {
     let current = slot.appearances.get(&slot.state);
-    json!({"title_parameters":style(slot,actions),"title_custom":current.is_some_and(|s|s.user_title.is_some()),"image_custom":custom_image(slot)})
+    json!({"title_parameters":style(slot,actions,defaults),"style_custom":explicit_style(slot,actions),"title_custom":current.is_some_and(|s|s.user_title.is_some()),"image_custom":custom_image(slot)})
 }
 pub(super) fn pixels(slot: &Slot, state: u64) -> Option<DynamicImage> {
     slot.appearances
@@ -313,7 +379,7 @@ pub(super) fn pixels(slot: &Slot, state: u64) -> Option<DynamicImage> {
         .cloned()
 }
 fn check(request: &Value, slot: &Slot, actions: &[Action]) -> Result<()> {
-    for name in ["reset_title", "reset_image"] {
+    for name in ["reset_title", "reset_image", "reset_style"] {
         if let Some(value) = request.get(name) {
             ensure!(value.is_boolean(), "Reset flags must be boolean");
         }
@@ -322,7 +388,12 @@ fn check(request: &Value, slot: &Slot, actions: &[Action]) -> Result<()> {
         !(request.get("title").is_some() && request["reset_title"] == true),
         "Choose a title or reset it, not both"
     );
-    let modern = request.get("title_parameters").is_some()
+    ensure!(
+        !(request["reset_style"] == true && request.get("title_parameters").is_some()),
+        "Choose a style or reset it, not both"
+    );
+    let modern = request.get("reset_style").is_some()
+        || request.get("title_parameters").is_some()
         || request.get("image_path").is_some()
         || request.get("reset_image").is_some()
         || request.get("reset_title").is_some()
@@ -367,15 +438,20 @@ fn check(request: &Value, slot: &Slot, actions: &[Action]) -> Result<()> {
 struct Prepared {
     slot: Slot,
     changed_title: bool,
+    icon: Option<(String, Vec<u8>)>,
 }
 fn prepare(
     request: &Value,
     mut slot: Slot,
     actions: &[Action],
-    state_path: &Path,
-    save: bool,
+    defaults: &crate::global_fonts::Preferences,
 ) -> Result<Prepared> {
     let state = slot.state;
+    ensure!(
+        state < library::MAX_ACTION_STATES,
+        "Action state index exceeds limit"
+    );
+    let mut icon = None;
     let other_pixels: usize = slot
         .appearances
         .iter()
@@ -403,7 +479,12 @@ fn prepare(
             },
         );
     }
-    let base_style = style(&slot, actions);
+    let style_state = if slot.controller == "Encoder" || slot.raw["LinkedTitle"] == true {
+        0
+    } else {
+        state as usize
+    };
+    let base_style = style_at(&slot, defaults, style_state as u64);
     if !slot.states.is_array() {
         slot.states = json!([]);
     }
@@ -414,7 +495,8 @@ fn prepare(
     }
     let changed_title = request.get("title").is_some()
         || request["reset_title"] == true
-        || request.get("title_parameters").is_some();
+        || request.get("title_parameters").is_some()
+        || request["reset_style"] == true;
     if let Some(value) = request.get("title_parameters") {
         let patch = value
             .as_object()
@@ -427,7 +509,10 @@ fn prepare(
         let style: TitleStyle =
             serde_json::from_value(merged).context("Invalid title parameters")?;
         style.validate()?;
-        style.write_state(&mut states[state as usize])?;
+        style.write_state(&mut states[style_state])?;
+    }
+    if request["reset_style"] == true {
+        crate::global_fonts::remove_style(&mut states[style_state]);
     }
     let current = slot.appearances.get_mut(&state).unwrap();
     if request["reset_title"] == true {
@@ -467,23 +552,8 @@ fn prepare(
             other_pixels.saturating_add(image.as_bytes().len()) <= 64 * 1024 * 1024,
             "Action image states exceed 64 MiB decoded pixels"
         );
-        let stored = if save {
-            use sha2::{Digest, Sha256};
-            let id = format!("{:x}", Sha256::digest(&bytes));
-            crate::resources::materialize(
-                &state_path
-                    .parent()
-                    .context("State directory missing")?
-                    .join("appearance-assets"),
-                "icons",
-                &id,
-                &name,
-                &bytes,
-            )?
-        } else {
-            PathBuf::from(path)
-        };
-        current.user_image = Some(stored);
+        icon = Some((name, bytes));
+        current.user_image = Some(PathBuf::from(path));
         current.user_pixels = Some(image);
     }
     slot.title = title(&slot, actions);
@@ -493,11 +563,12 @@ fn prepare(
     Ok(Prepared {
         slot,
         changed_title,
+        icon,
     })
 }
 impl Controller {
     fn appearance_prepare(&self, request: &Value, save: bool) -> Result<(Prepared, String)> {
-        let (slot, actions, path, device) = {
+        let (slot, actions, device, defaults) = {
             let mut host = self.shared.lock().unwrap();
             ensure!(host.running, "Host has stopped");
             let context = request["context"]
@@ -526,7 +597,7 @@ impl Controller {
                     slot.controller != "Encoder" || slot.model.capabilities().strip,
                     "This encoder has no display to edit"
                 );
-                migrate(&mut slot, &host.actions);
+                migrate(&mut slot, &host.actions, &host.font_preferences);
                 check(request, &slot, &host.actions)?;
                 if let Some(target) = request["state"].as_u64().filter(|s| *s != slot.state) {
                     slot.state = target;
@@ -546,23 +617,23 @@ impl Controller {
                 Ok((
                     slot,
                     host.actions.clone(),
-                    host.state_path.clone(),
                     host.device.clone(),
+                    host.font_preferences.clone(),
                 ))
             })?
         };
-        let prepared = prepare(request, slot, &actions, &path, save)?;
+        let prepared = prepare(request, slot, &actions, &defaults)?;
         if save {
             // Warm the shared font cache before acquiring the engine lock for
             // commit; a newly selected family may require bounded font matching.
             let renderer = Renderer::new()?;
-            let _ = renderer.font_info(&style(&prepared.slot, &actions));
+            let _ = renderer.font_info(&style(&prepared.slot, &actions, &defaults));
         }
         Ok((prepared, device))
     }
     pub fn appearance_preview(&self, request: Value) -> Result<Value> {
         let (prepared, device) = self.appearance_prepare(&request, false)?;
-        let (actions, root, app_visual) = {
+        let (actions, root, app_visual, defaults) = {
             let mut host = self.shared.lock().unwrap();
             host.with_device(&device, |host| {
                 ensure!(host.running, "Host stopped");
@@ -581,14 +652,15 @@ impl Controller {
                     root,
                     openapp::visual(&host.application_artwork, &prepared.slot)
                         .map(|v| (v.icon.clone(), v.running)),
+                    host.font_preferences.clone(),
                 ))
             })?
         };
         let mut slot = prepared.slot;
         let renderer = Renderer::new()?;
-        let style = style(&slot, &actions);
+        let style = style(&slot, &actions, &defaults);
         let mut picture = if matches!(slot.controller.as_str(), "Encoder" | "Neo") {
-            display::dial_image(&renderer, &mut slot, root.as_deref(), &actions)?
+            display::dial_image(&renderer, &mut slot, root.as_deref(), &actions, &defaults)?
         } else {
             let size = if slot.model.key_width() != slot.model.key_height() {
                 (slot.model.key_width(), slot.model.key_height())
@@ -617,7 +689,7 @@ impl Controller {
         }
         let mut png = Cursor::new(Vec::new());
         picture.write_to(&mut png, image::ImageFormat::Png)?;
-        let flags = snapshot(&slot, &actions);
+        let flags = snapshot(&slot, &actions, &defaults);
         Ok(
             json!({"preview":format!("data:image/png;base64,{}",STANDARD.encode(png.into_inner())),"state":slot.state,"title":slot.title,"title_parameters":style,"title_custom":flags["title_custom"],"image_custom":flags["image_custom"],"font_info":renderer.font_info(&style)}),
         )
@@ -639,8 +711,9 @@ impl Controller {
         // and plugin updates received while the chosen file was being decoded.
         let original = current.clone();
         let mut replacement = original.clone();
-        migrate(&mut replacement, &host.actions);
+        migrate(&mut replacement, &host.actions, &host.font_preferences);
         let state = prepared.slot.state;
+        ensure!(state < library::MAX_ACTION_STATES, "Action state index exceeds limit");
         let incoming = prepared.slot.appearances[&state].clone();
         let entry = replacement
             .appearances
@@ -655,28 +728,38 @@ impl Controller {
             entry.user_pixels = incoming.user_pixels;
             entry.image_reset = incoming.image_reset;
         }
-        if request.get("title_parameters").is_some() {
-            if !replacement.states.is_array() {
-                replacement.states = json!([]);
+        if request.get("title_parameters").is_some() || request["reset_style"] == true {
+            let style_state = if replacement.controller == "Encoder" || replacement.raw["LinkedTitle"] == true { 0 } else { state as usize };
+            if !replacement.states.is_array() { replacement.states=json!([]); }
+            let states=replacement.states.as_array_mut().unwrap();states.resize_with(states.len().max(style_state+1),||json!({}));
+            if !replacement.raw["States"].is_array() { replacement.raw["States"]=json!([]); }
+            let raw_states=replacement.raw["States"].as_array_mut().unwrap();raw_states.resize_with(raw_states.len().max(style_state+1),||json!({}));
+            if request["reset_style"] == true {
+                crate::global_fonts::remove_style(&mut states[style_state]);
+                crate::global_fonts::remove_style(&mut raw_states[style_state]);
+            } else {
+                let style = TitleStyle::from_state(&prepared.slot.states[style_state])?;
+                style.write_state(&mut states[style_state])?;
+                style.write_state(&mut raw_states[style_state])?;
             }
-            let states = replacement.states.as_array_mut().unwrap();
-            states.resize_with(states.len().max(state as usize + 1), || json!({}));
-            states[state as usize] = prepared.slot.states[state as usize].clone();
-            if replacement
-                .raw
-                .as_object()
-                .is_some_and(|raw| !raw.is_empty())
-            {
-                if !replacement.raw["States"].is_array() {
-                    replacement.raw["States"] = json!([]);
+        }
+        let mut new_icon = None;
+        if let Some((name, bytes)) = prepared.icon {
+            use sha2::{Digest, Sha256};
+            let id = format!("{:x}", Sha256::digest(&bytes));
+            let root = host.state_path.parent().context("State directory missing")?.join("appearance-assets");
+            let path = root.join("icons").join(&id).join(&name);
+            let created = !path.try_exists()?;
+            let materialized = crate::resources::materialize(&root, "icons", &id, &name, &bytes);
+            if created {
+                new_icon = Some(path);
+            }
+            match materialized {
+                Ok(path) => replacement.appearances.get_mut(&state).unwrap().user_image = Some(path),
+                Err(error) => {
+                    if let Some(path) = new_icon { let _ = fs::remove_file(path); }
+                    return Err(error);
                 }
-                let raw_states = replacement.raw["States"].as_array_mut().unwrap();
-                raw_states.resize_with(raw_states.len().max(state as usize + 1), || json!({}));
-                if !raw_states[state as usize].is_object() {
-                    raw_states[state as usize] = json!({});
-                }
-                TitleStyle::from_state(&prepared.slot.states[state as usize])?
-                    .write_state(&mut raw_states[state as usize])?;
             }
         }
         replacement.title = title(&replacement, &host.actions);
@@ -684,13 +767,14 @@ impl Controller {
         host.store_slot(replacement.clone());
         if let Err(error) = host.persist() {
             host.store_slot(original);
+            if let Some(path) = new_icon { let _ = fs::remove_file(path); }
             return Err(error);
         }
         if prepared.changed_title {
             let mut edited = replacement.clone();
             edited.state = state;
             edited.title = title(&edited, &host.actions);
-            host.emit(&edited,"titleParametersDidChange",json!({"title":edited.title,"titleParameters":event_style(&edited,&host.actions),"state":state}));
+            host.emit(&edited,"titleParametersDidChange",json!({"title":edited.title,"titleParameters":event_style(&edited,&host.actions,&host.font_preferences),"state":state}));
         }
         host.render()
         }))
@@ -710,11 +794,14 @@ pub(super) fn legacy(host: &mut Host, request: &Value) -> Result<()> {
         .context("Unknown context")?
         .clone();
     check(request, &slot, &host.actions)?;
-    let prepared = prepare(request, slot, &host.actions, &host.state_path, false)?;
+    let prepared = prepare(request, slot.clone(), &host.actions, &host.font_preferences)?;
     host.store_slot(prepared.slot.clone());
-    host.persist()?;
+    if let Err(error) = host.persist() {
+        host.store_slot(slot);
+        return Err(error);
+    }
     if prepared.changed_title {
-        host.emit(&prepared.slot,"titleParametersDidChange",json!({"title":prepared.slot.title,"titleParameters":event_style(&prepared.slot,&host.actions),"state":prepared.slot.state}));
+        host.emit(&prepared.slot,"titleParametersDidChange",json!({"title":prepared.slot.title,"titleParameters":event_style(&prepared.slot,&host.actions,&host.font_preferences),"state":prepared.slot.state}));
     }
     host.render()
 }
@@ -783,7 +870,7 @@ impl Host {
                 "Title exceeds 4096 bytes"
             );
         }
-        migrate(slot, &self.actions);
+        migrate(slot, &self.actions, &self.font_preferences);
         let count = count(slot, &self.actions);
         ensure!(count <= 1024, "Action state count exceeds limit");
         let states: BTreeSet<_> = if let Some(state) = payload.get("state") {
@@ -918,6 +1005,60 @@ mod tests {
         path
     }
     #[test]
+    fn failed_icon_save_removes_new_file_and_keeps_original_appearance() {
+        let (dir, controller) = setup();
+        let image = svg(dir.path(), "uncommitted.svg", "red");
+        {
+            let mut host = controller.shared.lock().unwrap();
+            host.state_path = dir.path().join("blocked");
+            fs::create_dir(&host.state_path).unwrap();
+        }
+        let mut command = request(0);
+        command["image_path"] = json!(image);
+        command["title"] = json!("Uncommitted title");
+        assert!(controller.command(command).is_err());
+
+        let host = controller.shared.lock().unwrap();
+        assert_eq!(host.slots[0].title, "Zero");
+        assert!(
+            host.slots[0]
+                .appearances
+                .get(&0)
+                .is_none_or(|a| a.user_image.is_none())
+        );
+        let icons = dir.path().join("appearance-assets/icons");
+        for digest in fs::read_dir(icons).unwrap() {
+            assert_eq!(fs::read_dir(digest.unwrap().path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn legacy_appearance_bounds_state_and_rolls_back_failed_save() {
+        let (dir, controller) = setup();
+        let mut host = controller.shared.lock().unwrap();
+        let original = host.slots[0].clone();
+        let mut huge = original.clone();
+        huge.state = 1024;
+        let mut edit = request(0);
+        edit["title"] = json!("Uncommitted");
+        let error = prepare(&edit, huge, &host.actions, &host.font_preferences)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Action state index exceeds limit")
+        );
+        host.state_path = dir.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(legacy(&mut host, &edit).is_err());
+        assert_eq!(
+            serde_json::to_value(&host.slots[0]).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+    }
+
+    #[test]
     fn targeted_titles_reset_independently_and_blank_is_not_a_reset() {
         let (_dir, controller) = setup();
         let mut host = controller.shared.lock().unwrap();
@@ -1016,7 +1157,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        migrate(slot, &[]);
+        migrate(slot, &[], &Default::default());
         assert!(slot.appearances[&0].plugin_pixels.is_none());
         assert_eq!(
             slot.appearances[&0]
@@ -1198,7 +1339,7 @@ mod tests {
         host.hydrate_library_children();
         host.slots = host.library.visible().unwrap();
         assert!(
-            !snapshot(&host.slots[0], &host.actions)["title_custom"]
+            !snapshot(&host.slots[0], &host.actions, &host.font_preferences)["title_custom"]
                 .as_bool()
                 .unwrap()
         );
@@ -1219,6 +1360,7 @@ mod tests {
             host.slots[0].states[0]["FontFamily"] = json!("");
             host.slots[0].states[0]["TitleColor"] = json!("#123456");
             host.slots[0].states[0]["FontStyle"] = json!("Bold");
+            host.slots[0].states[0]["OutlineThickness"] = json!(4);
         }
         let mut command = request(0);
         command["title_parameters"] = json!({"fontSize":23});
@@ -1227,9 +1369,17 @@ mod tests {
         assert_eq!(host.slots[0].states[0]["FontFamily"], "");
         assert_eq!(host.slots[0].states[0]["TitleColor"], "#123456");
         assert_eq!(host.slots[0].states[0]["FontStyle"], "Bold");
+        assert_eq!(host.slots[0].states[0]["OutlineThickness"], 4);
         assert_eq!(host.slots[0].states[0]["Future"], 4);
         let event = rx.try_recv().unwrap();
         assert!(event["payload"].get("isInMultiAction").is_none());
+        assert_eq!(
+            event["payload"]["titleParameters"]
+                .as_object()
+                .unwrap()
+                .len(),
+            7
+        );
         assert_eq!(
             event["payload"]["titleParameters"]["fontFamily"],
             TitleStyle::default().font_family
@@ -1301,7 +1451,7 @@ mod tests {
             host.import_profile(&output).unwrap();
             let context = host.slots[0].context.clone();
             assert!(
-                snapshot(&host.slots[0], &host.actions)["image_custom"]
+                snapshot(&host.slots[0], &host.actions, &host.font_preferences)["image_custom"]
                     .as_bool()
                     .unwrap()
             );
@@ -1361,6 +1511,38 @@ mod tests {
             page.asset(page.slots[0].states[0]["Image"].as_str().unwrap())
                 .unwrap(),
             bytes
+        );
+    }
+    #[test]
+    fn reset_style_preserves_other_fields_and_uses_linked_state_zero() {
+        let (_dir, controller) = setup();
+        {
+            let mut host = controller.shared.lock().unwrap();
+            host.font_preferences.keys.font_size = 26.;
+            let slot = &mut host.slots[0];
+            slot.raw["LinkedTitle"] = json!(true);
+            slot.raw["States"] = json!([{"FontSize":17,"Future":42},{"FontSize":19}]);
+            slot.states = slot.raw["States"].clone();
+            let prefs = crate::global_fonts::Preferences::default();
+            migrate(slot, &[], &prefs);
+            let mut second = slot.clone();
+            second.state = 1;
+            assert_eq!(style(&second, &[], &prefs).font_size, 19.);
+        }
+        controller.command(json!({"command":"appearance","context":"test.context","expected_state":0,"state":1,"reset_style":true})).unwrap();
+        let host = controller.shared.lock().unwrap();
+        let slot = &host.slots[0];
+        assert!(!crate::global_fonts::has_style(&slot.states[0]));
+        assert_eq!(slot.raw["States"][0]["Future"], 42);
+        assert_eq!(
+            style(slot, &host.actions, &host.font_preferences).font_size,
+            26.
+        );
+        let mut second = slot.clone();
+        second.state = 1;
+        assert_eq!(
+            style(&second, &host.actions, &host.font_preferences).font_size,
+            19.
         );
     }
     #[test]

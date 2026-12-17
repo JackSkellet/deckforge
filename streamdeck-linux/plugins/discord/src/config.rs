@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -32,59 +36,127 @@ pub fn now() -> u64 {
         .as_secs()
 }
 pub fn path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("DECKFORGE_PLUGIN_DATA") {
+    path_from(|name| std::env::var_os(name))
+}
+fn path_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    let nonempty = |name| var(name).filter(|value| !value.is_empty());
+    if let Some(path) = nonempty("DECKFORGE_PLUGIN_DATA") {
         return Ok(PathBuf::from(path).join("discord-auth.json"));
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
+    let base = nonempty("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+        .or_else(|| nonempty("HOME").map(|p| PathBuf::from(p).join(".local/share")))
         .context("No private Discord plugin data directory")?;
     Ok(base.join("deckforge-discord/discord-auth.json"))
 }
-fn safe_directory(path: &Path, create: bool) -> Result<()> {
-    // Reject existing symlink ancestors before creating any child directory.
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(m) => ensure!(
-                !m.file_type().is_symlink() && m.is_dir(),
-                "Private config directory contains a symlink or non-directory"
-            ),
-            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+
+// Linux procfs lets ordinary filesystem operations address children of an
+// already opened directory, even if a prior path component is renamed.
+fn directory_fd_path(directory: &fs::File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+fn open_directory(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+fn system_directory(directory: &fs::File) -> Result<bool> {
+    let metadata = directory.metadata()?;
+    Ok(metadata.uid() == 0 && metadata.mode() & 0o022 == 0)
+}
+fn walk_directory(path: &Path, create: bool, allow_system_links: bool) -> Result<(fs::File, bool)> {
+    let mut directory = open_directory(Path::new("/"))?;
+    let mut trusted = system_directory(&directory)?;
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::ParentDir => component.as_os_str(),
+            _ => continue,
+        };
+        let child = directory_fd_path(&directory).join(name);
+        directory = match open_directory(&child) {
+            Ok(directory) => directory,
+            Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&child)
+                    && error.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(error.into());
+                }
+                open_directory(&child)?
+            }
+            Err(error) => {
+                // System aliases such as /home -> /var/home are allowed only
+                // under a protected root-owned prefix and to another such path.
+                if !allow_system_links || !trusted || components.peek().is_none() {
+                    return Err(error.into());
+                }
+                let metadata = fs::symlink_metadata(&child)?;
+                ensure!(
+                    metadata.is_symlink() && metadata.uid() == 0,
+                    "Private config directory contains an untrusted symlink or non-directory"
+                );
+                let target = fs::canonicalize(&child)?;
+                let (target, trusted_target) = walk_directory(&target, false, false)?;
+                ensure!(
+                    trusted_target,
+                    "System config directory alias resolves outside a protected prefix"
+                );
+                target
+            }
+        };
+        trusted = trusted && system_directory(&directory)?;
     }
-    if create {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-    }
-    let m = fs::metadata(path)?;
+    Ok((directory, trusted))
+}
+fn validate_directory(directory: &fs::File, create: bool) -> Result<()> {
+    let metadata = directory.metadata()?;
     ensure!(
-        m.uid() == unsafe { libc::geteuid() },
+        metadata.uid() == unsafe { libc::geteuid() },
         "Private config directory has another owner"
     );
-    if create {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if create && metadata.mode() & 0o7777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    } else {
+        ensure!(
+            metadata.mode() & 0o077 == 0,
+            "Private config directory must have mode 0700"
+        );
     }
-    ensure!(
-        fs::metadata(path)?.mode() & 0o077 == 0,
-        "Private config directory must have mode 0700"
-    );
     Ok(())
 }
-pub fn load(path: &Path) -> Result<Option<Config>> {
-    if !path.try_exists()? {
-        return Ok(None);
+fn location(path: &Path, create: bool) -> Result<(fs::File, PathBuf)> {
+    let parent = path.parent().context("Private config has no directory")?;
+    let (directory, _) = walk_directory(&std::path::absolute(parent)?, create, true)?;
+    if create {
+        validate_directory(&directory, true)?;
     }
-    safe_directory(
-        path.parent().context("Private config has no directory")?,
-        false,
-    )?;
-    let file = fs::OpenOptions::new()
+    let file = directory_fd_path(&directory)
+        .join(path.file_name().context("Private config has no filename")?);
+    Ok((directory, file))
+}
+fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+pub fn load(path: &Path) -> Result<Option<Config>> {
+    let (directory, path) = match location(path, false) {
+        Ok(location) => location,
+        Err(error) if not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    validate_directory(&directory, false)?;
     let m = file.metadata()?;
     ensure!(
         m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
@@ -103,15 +175,15 @@ pub fn load(path: &Path) -> Result<Option<Config>> {
 }
 pub fn save(path: &Path, config: &Config) -> Result<()> {
     validate(config)?;
-    let parent = path.parent().context("Private config has no directory")?;
-    safe_directory(parent, true)?;
-    if let Ok(m) = fs::symlink_metadata(path) {
+    let (directory, path) = location(path, true)?;
+    if let Ok(m) = fs::symlink_metadata(&path) {
         ensure!(
             m.is_file() && !m.file_type().is_symlink(),
             "Private config destination is not a regular file"
         );
     }
-    let temporary = parent.join(format!(".discord-auth-{}.tmp", uuid::Uuid::new_v4()));
+    let temporary =
+        directory_fd_path(&directory).join(format!(".discord-auth-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -130,11 +202,12 @@ pub fn save(path: &Path, config: &Config) -> Result<()> {
     result
 }
 pub fn forget(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && parent.exists()
-    {
-        safe_directory(parent, false)?;
-    }
+    let (directory, path) = match location(path, false) {
+        Ok(location) => location,
+        Err(error) if not_found(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    validate_directory(&directory, false)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -170,17 +243,92 @@ pub fn validate(config: &Config) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn credentials_are_private_and_round_trip_outside_action_settings() {
+    fn empty_environment_paths_use_the_next_nonempty_source() {
+        let resolve = |plugin: &str, xdg: &str, home: &str| {
+            path_from(|name| {
+                [
+                    ("DECKFORGE_PLUGIN_DATA", plugin),
+                    ("XDG_DATA_HOME", xdg),
+                    ("HOME", home),
+                ]
+                .into_iter()
+                .find_map(|(key, value)| (key == name).then(|| OsString::from(value)))
+            })
+        };
+        assert_eq!(
+            resolve("/plugin", "", "").unwrap(),
+            Path::new("/plugin/discord-auth.json")
+        );
+        assert_eq!(
+            resolve("", "/xdg", "/home/user").unwrap(),
+            Path::new("/xdg/deckforge-discord/discord-auth.json")
+        );
+        assert_eq!(
+            resolve("", "", "/home/user").unwrap(),
+            Path::new("/home/user/.local/share/deckforge-discord/discord-auth.json")
+        );
+        assert!(resolve("", "", "").is_err());
+    }
+
+    #[test]
+    fn config_round_trips_through_system_symlink_ancestor() {
+        let alias = Path::new("/var/run");
+        // Some Linux installations provide a real directory here.
+        if !fs::symlink_metadata(alias)
+            .is_ok_and(|metadata| metadata.is_symlink() && metadata.uid() == 0)
+        {
+            eprintln!("system alias fixture requires a root-owned /var/run symlink");
+            return;
+        }
+        let target = fs::canonicalize(alias).unwrap();
+        let mut via_alias = alias.to_path_buf();
+        for component in target.components() {
+            if matches!(component, Component::Normal(_)) {
+                via_alias.push("..");
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("private/auth.json");
-        let config = Config {
+        let absolute = fs::canonicalize(dir.path()).unwrap();
+        let path = via_alias
+            .join(absolute.strip_prefix("/").unwrap())
+            .join("private/auth");
+        let config = fixture_config();
+        save(&path, &config).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().client_id, config.client_id);
+        assert!(dir.path().join("private/auth").is_file());
+        forget(&path).unwrap();
+        assert!(load(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn config_rejects_symlinks_under_user_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("original");
+        fs::create_dir(&target).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let path = alias.join("private/auth");
+        assert!(load(&path).is_err());
+        assert!(save(&path, &fixture_config()).is_err());
+        assert!(!target.join("private").exists());
+    }
+
+    fn fixture_config() -> Config {
+        Config {
             enabled: false,
             client_id: "123456789012345678".into(),
             client_secret: "fixture-secret".into(),
             redirect_uri: String::new(),
             scopes: vec!["rpc".into()],
             token: None,
-        };
+        }
+    }
+
+    #[test]
+    fn credentials_are_private_and_round_trip_outside_action_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private/auth.json");
+        let config = fixture_config();
         save(&path, &config).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
@@ -198,14 +346,7 @@ mod tests {
         let target = dir.path().join("other");
         fs::write(&target, "original").unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let config = Config {
-            enabled: false,
-            client_id: "123456789012345678".into(),
-            client_secret: "fixture-secret".into(),
-            redirect_uri: String::new(),
-            scopes: vec!["rpc".into()],
-            token: None,
-        };
+        let config = fixture_config();
         assert!(save(&path, &config).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), "original");
     }

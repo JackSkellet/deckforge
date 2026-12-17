@@ -80,3 +80,22 @@ matches are not evidence of editor history. Compact source evidence:
 ambiguous-record conflict behavior, long-running history load, physical-device
 acceptance and fault injection after durable commit remain unverified. Full
 UI-04 and overall parity are not complete.
+
+## Failed direct library edits, 16 October 2026
+
+Direct profile/page/folder and pin edits now use a staged library commit before
+live projections change. A failed initial save therefore produces no history
+entry, input release or plugin lifecycle event. This brings these direct edits
+under the same persistence ordering already used for history restoration.
+Successful reorder still creates one reversible edit and updates page indicators;
+page/profile cursors and folder stacks are saved in the initial commit.
+See [library transactions](PROFILE_BACKUPS.md#library-edit-transactions-16-october-2026)
+for the exact tested operations and remaining boundaries.
+
+Canvas edit checkpoint, 16 October 2026: assignment/replacement/removal now commit
+before live lifecycle changes, and failed editor settings writes restore previous
+host values before history capture. Failed operations therefore add no phantom
+Undo entry. Native Counter verification covers error/draft retention, retry,
+replacement identity, ignored late release, removal Undo and restart. This does
+not make a grouped multi-request Save into one filesystem transaction. See
+[canvas edit recovery](PROFILE_BACKUPS.md#canvas-edit-recovery-16-october-2026).

@@ -99,8 +99,13 @@ unselected; disconnecting requires an explicit choice. Volume adjustments show
 signed percentages while preserving the original encoded settings. Input target
 volume is limited to 100%, output/user volume to 200%.
 
-Long-press notification/statistics actions and dynamic server-avatar artwork remain
-unimplemented and are labeled accordingly. Permission-dependent operations retain
+Server Statistics image/count badges, static server icons and dynamic
+voice-participant artwork are implemented. New Disconnect choices save `[leave]`,
+with legacy values retained until edited. See
+[voice artwork and limits](DISCORD_AVATARS.md). Original Discord 2.4 Windows
+and macOS long-press handlers are empty; the inspector retains those settings and
+explains why they are disabled. Empty notification navigation now alerts. Server
+Statistics Open can await a first channel for 30 seconds, with lifecycle cancellation. Permission-dependent operations retain
 explicit authorization requirements; displaying a control does not grant access.
 
 ## Validation

@@ -2,6 +2,7 @@
 mod actions;
 mod auth;
 mod auth_error;
+mod avatars;
 mod config;
 mod graphics;
 mod ipc;
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -27,6 +28,7 @@ struct Options {
     ipc: Vec<PathBuf>,
     oauth: String,
     widget: String,
+    avatars: String,
 }
 struct Pending {
     cmd: String,
@@ -34,10 +36,18 @@ struct Pending {
     since: Instant,
     args: Option<Value>,
     subscription_event: Option<String>,
+    voice_revision: u64,
 }
 struct OAuthResult {
     generation: u64,
+    refresh: bool,
     result: Result<config::Token>,
+}
+struct AvatarResult {
+    generation: u64,
+    request: uuid::Uuid,
+    key: String,
+    image: Option<String>,
 }
 struct WidgetResult {
     generation: u64,
@@ -59,12 +69,15 @@ struct Runtime {
     widget_endpoint: String,
     allow_authorize: bool,
     force_authorize: bool,
-    candidate_token: Option<config::Token>,
+    candidate_token: Option<(config::Token, bool)>,
+    refresh_attempted: bool,
+    saved_token_rejected: bool,
     auth_notice: Option<String>,
     auth_nonce: Option<String>,
     http: reqwest::Client,
     outgoing: mpsc::Sender<Value>,
     rpc: Option<mpsc::Sender<ipc::Command>>,
+    rpc_queue: VecDeque<ipc::Command>,
     events: mpsc::Receiver<ipc::Event>,
     task: Option<AbortTask>,
     oauth_results: mpsc::Receiver<OAuthResult>,
@@ -74,6 +87,11 @@ struct Runtime {
     widget_sender: mpsc::Sender<WidgetResult>,
     widget_results: mpsc::Receiver<WidgetResult>,
     widget_tasks: HashMap<String, AbortTask>,
+    avatar_endpoint: String,
+    avatar_sender: mpsc::Sender<AvatarResult>,
+    avatar_results: mpsc::Receiver<AvatarResult>,
+    avatar_tasks: HashMap<String, (uuid::Uuid, AbortTask)>,
+    sent_server_images: HashMap<(String, u64), Value>,
     pending: HashMap<String, Pending>,
     inspectors: HashMap<String, String>,
     actions: HashMap<String, String>,
@@ -81,6 +99,7 @@ struct Runtime {
     authenticated: bool,
     message: String,
     voice_channel: Option<String>,
+    voice_revision: u64,
 }
 impl Runtime {
     fn new(options: &Options, outgoing: mpsc::Sender<Value>) -> Result<Self> {
@@ -88,6 +107,7 @@ impl Runtime {
         let (_, events) = mpsc::channel(1);
         let (oauth_sender, oauth_results) = mpsc::channel(8);
         let (widget_sender, widget_results) = mpsc::channel(32);
+        let (avatar_sender, avatar_results) = mpsc::channel(8);
         Ok(Self {
             engine: ActionEngine::new(),
             saved,
@@ -98,14 +118,18 @@ impl Runtime {
             allow_authorize: false,
             force_authorize: false,
             candidate_token: None,
+            refresh_attempted: false,
+            saved_token_rejected: false,
             auth_notice: None,
             auth_nonce: None,
             http: reqwest::Client::builder()
+                .user_agent(concat!("DeckforgeDiscord/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             outgoing,
             rpc: None,
+            rpc_queue: VecDeque::new(),
             events,
             task: None,
             oauth_results,
@@ -115,6 +139,11 @@ impl Runtime {
             widget_sender,
             widget_results,
             widget_tasks: HashMap::new(),
+            avatar_endpoint: options.avatars.clone(),
+            avatar_sender,
+            avatar_results,
+            avatar_tasks: HashMap::new(),
+            sent_server_images: HashMap::new(),
             pending: HashMap::new(),
             inspectors: HashMap::new(),
             actions: HashMap::new(),
@@ -122,6 +151,7 @@ impl Runtime {
             authenticated: false,
             message,
             voice_channel: None,
+            voice_revision: 0,
         })
     }
     async fn host(&self, value: Value) -> Result<()> {
@@ -136,10 +166,81 @@ impl Runtime {
         }
         Ok(())
     }
+    fn sync_images(&mut self) {
+        if !self.authenticated {
+            self.avatar_tasks.clear();
+            return;
+        }
+        let keys = self.engine.image_requests();
+        self.avatar_tasks.retain(|key, _| keys.contains(key));
+        for key in keys {
+            if self.avatar_tasks.len() >= 4 {
+                break;
+            }
+            if self.avatar_tasks.contains_key(&key) {
+                continue;
+            }
+            let client = self.http.clone();
+            let base = self.avatar_endpoint.clone();
+            let sender = self.avatar_sender.clone();
+            let generation = self.generation;
+            let identity = key.clone();
+            let request = uuid::Uuid::new_v4();
+            let task = tokio::spawn(async move {
+                let image = avatars::load(&client, &base, &identity).await.ok();
+                let _ = sender
+                    .send(AvatarResult {
+                        generation,
+                        request,
+                        key: identity,
+                        image,
+                    })
+                    .await;
+            });
+            self.avatar_tasks.insert(key, (request, AbortTask(task)));
+        }
+    }
+    async fn on_avatar(&mut self, result: AvatarResult) -> Result<()> {
+        if result.generation != self.generation
+            || !self.authenticated
+            || self
+                .avatar_tasks
+                .get(&result.key)
+                .is_none_or(|(id, _)| *id != result.request)
+        {
+            return Ok(());
+        }
+        self.avatar_tasks.remove(&result.key);
+        let effects = self.engine.image_ready(result.key, result.image);
+        self.effects(effects).await
+    }
     async fn effects(&mut self, effects: Vec<Effect>) -> Result<()> {
+        self.sync_images();
         for effect in effects {
             match effect {
-                Effect::Host(value) => self.host(value).await?,
+                Effect::Host(value) => {
+                    if value["event"] == "setImage"
+                        && let (Some(context), Some(state)) = (
+                            value["context"].as_str(),
+                            value["payload"]["state"].as_u64(),
+                        )
+                        && self.actions.get(context).is_some_and(|a| {
+                            matches!(
+                                a.as_str(),
+                                "com.elgato.discord.channel.voice"
+                                    | "com.elgato.discord.serverstats"
+                            )
+                        })
+                    {
+                        let key = (context.to_owned(), state);
+                        let image = value["payload"]["image"].clone();
+                        if self.sent_server_images.get(&key) == Some(&image) {
+                            continue;
+                        }
+                        self.sent_server_images.insert(key, image);
+                    }
+                    self.host(value).await?
+                }
                 Effect::Subscription {
                     event,
                     args,
@@ -147,6 +248,7 @@ impl Runtime {
                     subscribe,
                 } => {
                     if self.authenticated {
+                        let channel = args["channel_id"].as_str().map(str::to_owned);
                         self.request(
                             if subscribe {
                                 "SUBSCRIBE"
@@ -156,8 +258,12 @@ impl Runtime {
                             args,
                             context,
                             Some(&event),
-                        )
-                        .await?;
+                        )?;
+                        if event == "MESSAGE_CREATE"
+                            && let Some(channel) = channel
+                        {
+                            self.engine.message_subscription_queued(channel, subscribe);
+                        }
                     }
                 }
                 Effect::GuildWidget { guild_id } => {
@@ -186,28 +292,26 @@ impl Runtime {
                 }
                 Effect::Rpc { cmd, args, context } => {
                     if self.authenticated {
-                        self.request(&cmd, args, context, None).await?;
+                        self.request(&cmd, args, context, None)?;
                     }
                 }
             }
         }
         Ok(())
     }
-    async fn request(
+    fn request(
         &mut self,
         cmd: &str,
         args: Value,
         context: Option<String>,
         evt: Option<&str>,
     ) -> Result<()> {
-        let Some(sender) = self.rpc.as_ref() else {
-            return Ok(());
-        };
-        self.pending
-            .retain(|_, p| p.since.elapsed() < Duration::from_secs(600));
+        const MAX_PENDING_RPC: usize = 4096;
+        let sender = self.rpc.as_ref().context("Discord transport unavailable")?;
+        ensure!(!sender.is_closed(), "Discord transport closed");
         ensure!(
-            self.pending.len() < 512,
-            "Too many outstanding Discord RPC requests"
+            self.pending.len() < MAX_PENDING_RPC && self.rpc_queue.len() < MAX_PENDING_RPC,
+            "Too many pending Discord RPC requests"
         );
         let nonce = uuid::Uuid::new_v4().to_string();
         let echoed_args =
@@ -216,13 +320,22 @@ impl Runtime {
         if let Some(evt) = evt {
             frame["evt"] = json!(evt);
         }
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            sender.send(ipc::Command::Frame(frame)),
-        )
-        .await
-        .context("Discord command queue is busy")?
-        .context("Discord transport stopped")?;
+        // Preserve command order. If the transport is full, the event loop
+        // resumes sending while it continues to receive Discord replies.
+        let command = ipc::Command::Frame(frame);
+        if self.rpc_queue.is_empty() {
+            match sender.try_send(command) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+                    self.rpc_queue.push_back(command);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    anyhow::bail!("Discord transport closed");
+                }
+            }
+        } else {
+            self.rpc_queue.push_back(command);
+        }
         if matches!(cmd, "AUTHORIZE" | "AUTHENTICATE") {
             self.auth_nonce = Some(nonce.clone());
         }
@@ -234,6 +347,7 @@ impl Runtime {
                 since: Instant::now(),
                 args: echoed_args,
                 subscription_event: evt.map(str::to_owned),
+                voice_revision: self.voice_revision,
             },
         );
         Ok(())
@@ -251,29 +365,58 @@ impl Runtime {
         }
         // One deadline fits inside the host's 750 ms SIGTERM grace. UI failures
         // must never interrupt physical held-control releases or their flush.
-        let cleanup_ok = matches!(
-            tokio::time::timeout(Duration::from_millis(500), async {
-                self.effects(releases).await?;
-                if let Some(sender) = self.rpc.as_ref() {
+        let cleanup_ok =
+            if self.connected && !releases.is_empty() {
+                matches!(
+                tokio::time::timeout(Duration::from_millis(500), async {
+                    for effect in releases {
+                        if let Effect::Rpc { cmd, args, context } = effect {
+                            self.request(&cmd, args, context, None)?;
+                        }
+                    }
+                    let sender = self.rpc.as_ref().context("Discord transport stopped")?;
                     let (done, receipt) = tokio::sync::oneshot::channel();
-                    sender
-                        .send(ipc::Command::Flush(done))
-                        .await
-                        .context("Discord transport stopped")?;
-                    receipt.await.context("Discord release flush failed")?;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-            .await,
-            Ok(Ok(()))
-        );
+                    self.rpc_queue.push_back(ipc::Command::Flush(done));
+                    let flush = async {
+                        while let Some(command) = self.rpc_queue.pop_front() {
+                            sender.send(command).await.context("Discord transport stopped")?;
+                        }
+                        receipt.await.context("Discord release flush failed")
+                    };
+                    tokio::pin!(flush);
+                    // A full inbound channel can block the transport from
+                    // reaching the release and flush during shutdown.
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut flush => break result,
+                            event = self.events.recv(), if self.task.is_some() => {
+                                match event {
+                                    Some(ipc::Event::Frame(_)) => {},
+                                    _ => break Err(anyhow::anyhow!("Discord transport stopped")),
+                                }
+                            }
+                        }
+                    }
+                })
+                .await,
+                Ok(Ok(()))
+            )
+            } else {
+                true
+            };
+        self.rpc_queue.clear();
         self.generation = self.generation.wrapping_add(1);
         self.task = None;
         self.oauth_task = None;
         self.widget_tasks.clear();
+        self.avatar_tasks.clear();
         self.rpc = None;
         self.pending.clear();
         self.candidate_token = None;
+        self.refresh_attempted = false;
+        self.saved_token_rejected = false;
+        self.auth_notice = None;
         self.auth_nonce = None;
         self.connected = false;
         self.authenticated = false;
@@ -362,6 +505,10 @@ impl Runtime {
         let kind = event["event"].as_str().unwrap_or("");
         let context = event["context"].as_str().unwrap_or("");
         let action = event["action"].as_str().unwrap_or("");
+        if matches!(kind, "willAppear" | "willDisappear") {
+            self.sent_server_images
+                .retain(|(owner, _), _| owner != context);
+        }
         if kind == "willAppear" {
             self.actions.insert(context.into(), action.into());
         }
@@ -443,14 +590,11 @@ impl Runtime {
         self.allow_authorize = explicit;
         self.force_authorize = force_authorize;
         self.auth_notice = None;
-        let (sender, commands) = mpsc::channel(64);
         let (events, received) = mpsc::channel(64);
         self.events = received;
-        self.rpc = Some(sender);
         self.task = Some(AbortTask(tokio::spawn(ipc::supervise(
             self.paths.clone(),
             config.client_id,
-            commands,
             events,
         ))));
         self.status().await
@@ -466,34 +610,55 @@ impl Runtime {
         let generation = self.generation;
         self.oauth_task = Some(AbortTask(tokio::spawn(async move {
             let result = auth::exchange(&client, &endpoint, &config, &code, refresh).await;
-            let _ = tx.send(OAuthResult { generation, result }).await;
+            let _ = tx
+                .send(OAuthResult {
+                    generation,
+                    refresh,
+                    result,
+                })
+                .await;
         })));
         Ok(())
     }
-    async fn ready(&mut self) -> Result<()> {
-        let saved = self
+    fn refresh_saved_token(&mut self) -> Result<bool> {
+        if self.refresh_attempted {
+            return Ok(false);
+        }
+        let refresh_token = self
             .saved
-            .clone()
-            .context("Discord application not configured")?;
+            .as_ref()
+            .and_then(|saved| saved.token.as_ref())
+            .map(|token| &token.refresh_token)
+            .filter(|token| !token.is_empty())
+            .cloned();
+        let Some(refresh_token) = refresh_token else {
+            return Ok(false);
+        };
+        self.refresh_attempted = true;
+        self.auth_notice = None;
+        self.message = "Refreshing Discord authorization…".into();
+        self.exchange(refresh_token, true)?;
+        Ok(true)
+    }
+    async fn ready(&mut self) -> Result<()> {
+        if self.auth_nonce.is_some() || self.oauth_task.is_some() || self.authenticated {
+            return Ok(());
+        }
+        let token = self.saved.as_ref().and_then(|saved| saved.token.as_ref());
         if self.force_authorize {
             self.authorize().await?;
-        } else if let Some(token) = saved.token {
-            if token.expires_at > config::now() + 60 {
-                self.message = "Authenticating saved Discord session…".into();
-                self.request(
-                    "AUTHENTICATE",
-                    json!({"access_token":token.access_token}),
-                    None,
-                    None,
-                )
-                .await?;
-            } else if !token.refresh_token.is_empty() {
-                self.message = "Refreshing Discord authorization…".into();
-                self.exchange(token.refresh_token, true)?;
-            } else {
-                self.authorize().await?;
-            }
-        } else {
+        } else if let Some(token) = token
+            && !self.saved_token_rejected
+            && token.expires_at > config::now() + 60
+        {
+            self.message = "Authenticating saved Discord session…".into();
+            self.request(
+                "AUTHENTICATE",
+                json!({"access_token":token.access_token}),
+                None,
+                None,
+            )?;
+        } else if !self.refresh_saved_token()? {
             self.authorize().await?;
         }
         self.status().await
@@ -511,13 +676,15 @@ impl Runtime {
         let args = json!({"client_id":saved.client_id,"scopes":saved.scopes});
         self.message =
             "Approve this application in Discord. RPC scopes may require Discord approval.".into();
-        self.request("AUTHORIZE", args, None, None).await
+        self.request("AUTHORIZE", args, None, None)
     }
-    async fn subscriptions(&mut self, channel: Option<String>) -> Result<()> {
+    fn subscriptions(&mut self, channel: Option<String>) -> Result<()> {
         if self.voice_channel == channel {
             return Ok(());
         }
-        let old = self.voice_channel.take();
+        ensure!(self.rpc.is_some(), "Discord transport unavailable");
+        self.voice_revision = self.voice_revision.wrapping_add(1);
+        let old = self.voice_channel.clone();
         for (command, id) in [("UNSUBSCRIBE", old), ("SUBSCRIBE", channel.clone())] {
             if let Some(id) = id {
                 for event in [
@@ -527,8 +694,7 @@ impl Runtime {
                     "SPEAKING_START",
                     "SPEAKING_STOP",
                 ] {
-                    self.request(command, json!({"channel_id":id}), None, Some(event))
-                        .await?;
+                    self.request(command, json!({"channel_id":id}), None, Some(event))?;
                 }
             }
         }
@@ -537,7 +703,8 @@ impl Runtime {
     }
     async fn on_rpc(&mut self, event: ipc::Event) -> Result<()> {
         match event {
-            ipc::Event::Connected => {
+            ipc::Event::Connected(sender) => {
+                self.rpc = Some(sender);
                 self.connected = true;
                 self.message = "Discord IPC connected; awaiting ready event…".into();
                 self.status().await?;
@@ -546,10 +713,16 @@ impl Runtime {
                 self.generation = self.generation.wrapping_add(1);
                 self.oauth_task = None;
                 self.candidate_token = None;
+                self.refresh_attempted = false;
+                self.saved_token_rejected = false;
+                self.auth_notice = None;
                 self.auth_nonce = None;
                 self.force_authorize = false;
                 self.widget_tasks.clear();
+                self.avatar_tasks.clear();
                 self.pending.clear();
+                self.rpc_queue.clear();
+                self.rpc = None;
                 self.connected = false;
                 self.authenticated = false;
                 self.voice_channel = None;
@@ -575,10 +748,16 @@ impl Runtime {
                         return Ok(());
                     };
                     ensure!(cmd == pending.cmd, "Discord RPC response command mismatch");
-                    if matches!(cmd.as_str(), "AUTHORIZE" | "AUTHENTICATE")
-                        && self.auth_nonce.as_deref() != Some(nonce)
+                    if matches!(cmd.as_str(), "GET_SELECTED_VOICE_CHANNEL" | "GET_CHANNEL")
+                        && pending.voice_revision != self.voice_revision
                     {
                         return Ok(());
+                    }
+                    if matches!(cmd.as_str(), "AUTHORIZE" | "AUTHENTICATE") {
+                        if self.auth_nonce.as_deref() != Some(nonce) {
+                            return Ok(());
+                        }
+                        self.auth_nonce = None;
                     }
                     if let Some(event) = pending.subscription_event {
                         frame["_subscription_event"] = json!(event);
@@ -593,14 +772,25 @@ impl Runtime {
                     return Ok(());
                 }
                 if evt == "ERROR" && ["AUTHORIZE", "AUTHENTICATE"].contains(&cmd.as_str()) {
-                    let replacement_failed = cmd == "AUTHORIZE" || self.candidate_token.is_some();
+                    let candidate = self.candidate_token.take();
                     let message = auth_error::describe(&cmd, &frame["data"]);
                     self.authenticated = false;
+                    self.auth_notice = None;
                     let effects = self.engine.connection(false);
                     self.effects(effects).await?;
-                    if !replacement_failed || !self.restore_previous_authorization(&message).await?
+                    if cmd == "AUTHENTICATE"
+                        && candidate.is_none()
+                        && frame["data"]["code"].as_i64() == Some(4009)
                     {
-                        self.candidate_token = None;
+                        self.saved_token_rejected = true;
+                        if !self.refresh_saved_token()? {
+                            self.reauthorize_or_report(message).await?;
+                        }
+                    } else if candidate.as_ref().is_some_and(|(_, refresh)| *refresh) {
+                        self.reauthorize_or_report(message).await?;
+                    } else if (cmd != "AUTHORIZE" && candidate.is_none())
+                        || !self.restore_previous_authorization(&message)?
+                    {
                         self.force_authorize = false;
                         self.message = message;
                     }
@@ -617,13 +807,14 @@ impl Runtime {
                     return Ok(());
                 }
                 if cmd == "AUTHENTICATE" {
-                    if let Some(token) = self.candidate_token.take() {
+                    if let Some((token, _)) = self.candidate_token.take() {
                         let config = self.saved.as_mut().context("Discord config missing")?;
                         config.token = Some(token);
                         config::save(&self.config_path, config)?;
                     }
                     self.force_authorize = false;
                     self.authenticated = true;
+                    self.saved_token_rejected = false;
                     self.message = self
                         .auth_notice
                         .take()
@@ -634,22 +825,25 @@ impl Runtime {
                         "GUILD_CREATE",
                         "CHANNEL_CREATE",
                     ] {
-                        self.request("SUBSCRIBE", json!({}), None, Some(event))
-                            .await?;
+                        self.request("SUBSCRIBE", json!({}), None, Some(event))?;
                     }
                     if frame["data"]["scopes"]
                         .as_array()
                         .is_some_and(|scopes| scopes.iter().any(|s| s == "rpc.notifications.read"))
                     {
-                        self.request("SUBSCRIBE", json!({}), None, Some("NOTIFICATION_CREATE"))
-                            .await?;
+                        self.request("SUBSCRIBE", json!({}), None, Some("NOTIFICATION_CREATE"))?;
                     }
                     let effects = self.engine.connection(true);
                     self.effects(effects).await?;
                     self.status().await?;
                 }
                 if self.authenticated {
-                    let channel = if cmd == "GET_SELECTED_VOICE_CHANNEL" {
+                    let channel = if evt == "ERROR" {
+                        None
+                    } else if matches!(
+                        cmd.as_str(),
+                        "GET_SELECTED_VOICE_CHANNEL" | "SELECT_VOICE_CHANNEL"
+                    ) {
                         Some(frame["data"]["id"].as_str().map(str::to_owned))
                     } else if evt == "VOICE_CHANNEL_SELECT" {
                         Some(frame["data"]["channel_id"].as_str().map(str::to_owned))
@@ -657,7 +851,7 @@ impl Runtime {
                         None
                     };
                     if let Some(channel) = channel {
-                        self.subscriptions(channel).await?;
+                        self.subscriptions(channel)?;
                     }
                     let effects = self.engine.rpc_event(&frame);
                     self.effects(effects).await?;
@@ -666,9 +860,20 @@ impl Runtime {
         }
         Ok(())
     }
-    async fn restore_previous_authorization(&mut self, reason: &str) -> Result<bool> {
-        self.candidate_token = None;
+    async fn reauthorize_or_report(&mut self, message: String) -> Result<()> {
         self.force_authorize = false;
+        if self.allow_authorize {
+            self.authorize().await
+        } else {
+            self.message = message;
+            Ok(())
+        }
+    }
+    fn restore_previous_authorization(&mut self, reason: &str) -> Result<bool> {
+        self.force_authorize = false;
+        if self.saved_token_rejected {
+            return Ok(false);
+        }
         let token = self
             .saved
             .as_ref()
@@ -687,8 +892,7 @@ impl Runtime {
             json!({"access_token":token.access_token}),
             None,
             None,
-        )
-        .await?;
+        )?;
         Ok(true)
     }
     async fn on_oauth(&mut self, result: OAuthResult) -> Result<()> {
@@ -700,14 +904,14 @@ impl Runtime {
             Ok(token) => {
                 // Commit the replacement only after Discord accepts AUTHENTICATE.
                 // A refused upgrade must not destroy the working token on disk.
-                self.candidate_token = Some(token.clone());
+                let access_token = token.access_token.clone();
+                self.candidate_token = Some((token, result.refresh));
                 self.request(
                     "AUTHENTICATE",
-                    json!({"access_token":token.access_token}),
+                    json!({"access_token":access_token}),
                     None,
                     None,
-                )
-                .await?;
+                )?;
                 self.message = "Authenticating Discord RPC…".into();
             }
             Err(error) => {
@@ -715,7 +919,9 @@ impl Runtime {
                 self.authenticated = false;
                 let effects = self.engine.connection(false);
                 self.effects(effects).await?;
-                if !self.restore_previous_authorization(&message).await? {
+                if result.refresh {
+                    self.reauthorize_or_report(message).await?;
+                } else if !self.restore_previous_authorization(&message)? {
                     self.message = message;
                 }
             }
@@ -771,7 +977,16 @@ async fn run_until(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let sender = runtime.rpc.clone();
         let result = tokio::select! {
+            permit = async { sender.expect("active command queue").reserve_owned().await },
+                if !runtime.rpc_queue.is_empty() && runtime.rpc.as_ref().is_some_and(|sender| !sender.is_closed()) =>
+            {
+                if let Ok(permit) = permit {
+                    permit.send(runtime.rpc_queue.pop_front().expect("queued Discord command"));
+                }
+                Ok(())
+            }
             _=&mut shutdown=>break,
             message=reader.next()=>{
                 match message {Some(Ok(Message::Text(text)))=>{match serde_json::from_str::<Value>(&text){Ok(event)=>runtime.on_host(event).await,Err(_)=>Ok(())}},Some(Ok(Message::Close(_)))|None=>break,Some(Err(_))=>break,_=>Ok(())}
@@ -785,7 +1000,12 @@ async fn run_until(
                     runtime.effects(effects).await
                 } else { Ok(()) }
             }
-            _=tick.tick()=>{let effects=runtime.engine.tick();runtime.effects(effects).await}
+            result=runtime.avatar_results.recv()=>{match result {Some(result)=>runtime.on_avatar(result).await,None=>Ok(())}}
+            _=tick.tick()=>{
+                runtime.pending.retain(|_, p| p.since.elapsed() < Duration::from_secs(600));
+                let effects=runtime.engine.tick();
+                runtime.effects(effects).await
+            }
         };
         if let Err(error) = result {
             runtime.message = error.to_string();
@@ -817,6 +1037,7 @@ fn options() -> Result<Options> {
         ipc: ipc::paths(),
         oauth: "https://discord.com/api/oauth2/token".into(),
         widget: "https://discord.com/api/guilds".into(),
+        avatars: "https://cdn.discordapp.com".into(),
     })
 }
 #[tokio::main]
@@ -871,7 +1092,7 @@ mod integration {
             let config_path=dir.path().join("private/auth.json");
             config::save(&config_path,&config::Config{enabled:false,client_id:"123456789012345678".into(),client_secret:"fixture-secret".into(),redirect_uri:String::new(),scopes:vec!["rpc".into()],token:Some(config::Token{access_token:"fixture-access".into(),refresh_token:"fixture-refresh".into(),expires_at:config::now()+3600})}).unwrap();
             let server=TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let options=Options{host:format!("ws://{}",server.local_addr().unwrap()),uuid:"fixture-plugin".into(),registration:"registerPlugin".into(),config:config_path.clone(),ipc:vec![socket_path],oauth:"http://127.0.0.1:1/unused-fixture-endpoint".into(),widget:"http://127.0.0.1:1/unused-widget".into()};
+            let options=Options{host:format!("ws://{}",server.local_addr().unwrap()),uuid:"fixture-plugin".into(),registration:"registerPlugin".into(),config:config_path.clone(),ipc:vec![socket_path],oauth:"http://127.0.0.1:1/unused-fixture-endpoint".into(),widget:"http://127.0.0.1:1/unused-widget".into(),avatars:"http://127.0.0.1:1".into()};
             let plugin=tokio::spawn(run(options));
             let (tcp,_)=server.accept().await.unwrap();let mut host=tokio_tungstenite::accept_async(tcp).await.unwrap();
             let registration=host.next().await.unwrap().unwrap();assert_eq!(serde_json::from_str::<Value>(registration.to_text().unwrap()).unwrap(),json!({"event":"registerPlugin","uuid":"fixture-plugin"}));
@@ -898,11 +1119,22 @@ mod integration {
             send(&mut host,json!({"event":"keyDown","context":"notification-slot","action":"com.elgato.discord.notifications","payload":{}})).await;
             send(&mut host,json!({"event":"keyUp","context":"notification-slot","action":"com.elgato.discord.notifications","payload":{}})).await;
             let open=next_command(&mut peer,"SELECT_TEXT_CHANNEL").await;assert_eq!(open["args"]["channel_id"],"notice-channel");reply(&mut peer,&open,json!({})).await;
+            // The queue was cleared by Open. A second press reports an empty queue
+            // through the real host socket, without sending another RPC navigation.
+            send(&mut host,json!({"event":"keyDown","context":"notification-slot","action":"com.elgato.discord.notifications","payload":{}})).await;
+            send(&mut host,json!({"event":"keyUp","context":"notification-slot","action":"com.elgato.discord.notifications","payload":{}})).await;
+            loop {let message=host.next().await.unwrap().unwrap();let event:Value=serde_json::from_str(message.to_text().unwrap()).unwrap();if event["event"]=="showAlert"&&event["context"]=="notification-slot"{break;}}
             send(&mut host,json!({"event":"willAppear","context":"stats-slot","action":"com.elgato.discord.serverstats","payload":{"controller":"Keypad","settings":{"server":"123","select-press":"open","select-messages":"display","select-users":"active"}}})).await;
             let channels=next_command(&mut peer,"GET_CHANNELS").await;assert_eq!(channels["args"]["guild_id"],"123");reply(&mut peer,&channels,json!({"channels":[{"id":"text-channel","type":0},{"id":"voice-channel","type":2}]})).await;
             let subscription=next_command(&mut peer,"SUBSCRIBE").await;assert_eq!(subscription["evt"],"MESSAGE_CREATE");assert_eq!(subscription["args"]["channel_id"],"text-channel");reply(&mut peer,&subscription,json!({})).await;
             ipc::write_frame(&mut peer,1,br#"{"cmd":"DISPATCH","evt":"MESSAGE_CREATE","data":{"channel_id":"text-channel","message":{"author":{"id":"fixture-author"}}}}"#).await.unwrap();
-            loop {let message=host.next().await.unwrap().unwrap();let event:Value=serde_json::from_str(message.to_text().unwrap()).unwrap();if event["event"]=="setTitle"&&event["context"]=="stats-slot"&&event["payload"]["title"]=="1 messages\n1 active"{break;}}
+            loop {
+                use base64::{Engine as _,engine::general_purpose::STANDARD};
+                let message=host.next().await.unwrap().unwrap();let event:Value=serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if event["event"]=="setImage"&&event["context"]=="stats-slot"&&let Some(image)=event["payload"]["image"].as_str().and_then(|uri|uri.strip_prefix("data:image/svg+xml;base64,")) {
+                    let svg=String::from_utf8(STANDARD.decode(image).unwrap()).unwrap();if svg.contains("Messages: 1</title>")&&svg.contains("Active: 1</title>"){break;}
+                }
+            }
             send(&mut host,json!({"event":"keyDown","context":"stats-slot","action":"com.elgato.discord.serverstats","payload":{}})).await;
             send(&mut host,json!({"event":"keyUp","context":"stats-slot","action":"com.elgato.discord.serverstats","payload":{}})).await;
             let open=next_command(&mut peer,"SELECT_TEXT_CHANNEL").await;assert_eq!(open["args"]["channel_id"],"text-channel");reply(&mut peer,&open,json!({})).await;
@@ -957,6 +1189,7 @@ mod integration {
                     ipc: vec![path],
                     oauth: "http://127.0.0.1:1/unused-token".into(),
                     widget: "http://127.0.0.1:1/unused-widget".into(),
+                    avatars: "http://127.0.0.1:1".into(),
                 };
                 let plugin = tokio::spawn(run(options));
                 let (tcp, _) = server.accept().await.unwrap();
@@ -1030,6 +1263,7 @@ mod integration {
             ipc: vec![],
             oauth: "http://127.0.0.1:1/unused".into(),
             widget: "http://127.0.0.1:1/unused".into(),
+            avatars: "http://127.0.0.1:1".into(),
         };
         let mut runtime = Runtime::new(&options, outgoing).unwrap();
         let (sender, rpc) = mpsc::channel(64);
@@ -1046,6 +1280,273 @@ mod integration {
             }
         }
     }
+    async fn reject_token(runtime: &mut Runtime, frame: &Value) {
+        runtime
+            .on_rpc(ipc::Event::Frame(json!({
+                "cmd":"AUTHENTICATE", "evt":"ERROR", "nonce":frame["nonce"], "data":{"code":4009}
+            })))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_saved_token_refreshes_once_then_requests_new_consent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut runtime, mut rpc, _host, _dir) = runtime_fixture();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            runtime.oauth_endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+            runtime.allow_authorize = true;
+            runtime.task = Some(AbortTask(tokio::spawn(std::future::pending())));
+            runtime.ready().await.unwrap();
+            let saved = queued_frame(&mut rpc).await;
+            assert_eq!(saved["args"]["access_token"], "old-valid-token");
+            reject_token(&mut runtime, &saved).await;
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"refresh_token=old-refresh") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            assert!(
+                String::from_utf8(request)
+                    .unwrap()
+                    .contains("grant_type=refresh_token")
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let result = runtime.oauth_results.recv().await.unwrap();
+            runtime.on_oauth(result).await.unwrap();
+            let consent = queued_frame(&mut rpc).await;
+            assert_eq!(consent["cmd"], "AUTHORIZE");
+            assert_eq!(consent["args"]["scopes"], json!(["rpc"]));
+
+            runtime
+                .on_rpc(ipc::Event::Frame(json!({
+                    "cmd":"AUTHORIZE", "evt":"ERROR", "nonce":consent["nonce"], "data":{"code":4008}
+                })))
+                .await
+                .unwrap();
+            assert!(runtime.message.contains("AUTHORIZE failed"));
+            assert!(rpc.try_recv().is_err());
+            assert!(runtime.oauth_task.is_none());
+            assert_eq!(
+                config::load(&runtime.config_path)
+                    .unwrap()
+                    .unwrap()
+                    .token
+                    .unwrap()
+                    .access_token,
+                "old-valid-token"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_token_without_refresh_requires_explicit_connect_for_consent() {
+        for explicit in [false, true] {
+            let (mut runtime, mut rpc, _host, _dir) = runtime_fixture();
+            runtime.allow_authorize = explicit;
+            runtime
+                .saved
+                .as_mut()
+                .unwrap()
+                .token
+                .as_mut()
+                .unwrap()
+                .refresh_token
+                .clear();
+            runtime.ready().await.unwrap();
+            let saved = queued_frame(&mut rpc).await;
+            reject_token(&mut runtime, &saved).await;
+            if explicit {
+                assert_eq!(
+                    rpc.try_recv()
+                        .map(|command| match command {
+                            ipc::Command::Frame(frame) => frame["cmd"].clone(),
+                            _ => Value::Null,
+                        })
+                        .unwrap(),
+                    "AUTHORIZE"
+                );
+            } else {
+                assert!(rpc.try_recv().is_err());
+                assert!(runtime.message.contains("Use Connect"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_refreshed_token_requests_consent_without_repeating_refresh() {
+        let (mut runtime, mut rpc, _host, _dir) = runtime_fixture();
+        runtime.allow_authorize = true;
+        runtime.task = Some(AbortTask(tokio::spawn(std::future::pending())));
+        runtime.ready().await.unwrap();
+        let saved = queued_frame(&mut rpc).await;
+        reject_token(&mut runtime, &saved).await;
+        runtime
+            .on_oauth(OAuthResult {
+                generation: runtime.generation,
+                refresh: true,
+                result: Ok(config::Token {
+                    access_token: "refreshed-token".into(),
+                    refresh_token: "rotated-refresh".into(),
+                    expires_at: config::now() + 3600,
+                }),
+            })
+            .await
+            .unwrap();
+        let refreshed = queued_frame(&mut rpc).await;
+        assert_eq!(refreshed["args"]["access_token"], "refreshed-token");
+        reject_token(&mut runtime, &refreshed).await;
+        assert_eq!(queued_frame(&mut rpc).await["cmd"], "AUTHORIZE");
+        assert!(runtime.oauth_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_offline_or_without_held_controls_does_not_flush() {
+        for connected in [false, true] {
+            let (mut runtime, mut rpc, mut host, _dir) = runtime_fixture();
+            runtime.connected = connected;
+            runtime
+                .inspectors
+                .insert("held".into(), "com.elgato.discord.pushto.mute".into());
+            if !connected {
+                // Exercise the offline guard even if a held gesture has yet to be cleared.
+                runtime.engine.connection(true);
+                runtime.engine.host_event(&json!({"event":"willAppear","context":"held","action":"com.elgato.discord.pushto.mute","payload":{"settings":{}}}));
+                runtime.engine.host_event(&json!({"event":"keyDown","context":"held","action":"com.elgato.discord.pushto.mute","payload":{}}));
+            }
+            tokio::time::timeout(Duration::from_millis(100), runtime.stop("Stopped"))
+                .await
+                .expect("stop should return without waiting on the idle transport")
+                .unwrap();
+            assert!(rpc.try_recv().is_err());
+            assert_eq!(runtime.message, "Stopped");
+            assert!(
+                std::iter::from_fn(|| host.try_recv().ok())
+                    .any(|event| event["payload"]["auth"]["message"] == "Stopped")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_switch_keeps_previous_channel_if_batch_cannot_be_queued() {
+        let (mut runtime, _rpc, _host, _dir) = runtime_fixture();
+        runtime.voice_channel = Some("old".into());
+        runtime.rpc = None;
+        assert!(runtime.subscriptions(Some("new".into())).is_err());
+        assert_eq!(runtime.voice_channel.as_deref(), Some("old"));
+        assert_eq!(runtime.voice_revision, 0);
+        let (sender, mut receiver) = mpsc::channel(1);
+        runtime.rpc = Some(sender);
+        runtime.subscriptions(Some("new".into())).unwrap();
+        assert_eq!(runtime.voice_channel.as_deref(), Some("new"));
+        assert_eq!(runtime.voice_revision, 1);
+        let first = queued_frame(&mut receiver).await;
+        let frames = std::iter::once(first)
+            .chain(runtime.rpc_queue.drain(..).map(|command| {
+                let ipc::Command::Frame(frame) = command else {
+                    panic!("unexpected flush")
+                };
+                frame
+            }))
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 10);
+        assert!(
+            frames[..5]
+                .iter()
+                .all(|frame| frame["cmd"] == "UNSUBSCRIBE" && frame["args"]["channel_id"] == "old")
+        );
+        assert!(
+            frames[5..]
+                .iter()
+                .all(|frame| frame["cmd"] == "SUBSCRIBE" && frame["args"]["channel_id"] == "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn large_guild_subscription_burst_delivers_all_message_updates() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::collections::HashSet;
+
+        const CHANNELS: usize = 240;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (fixture, _, _, dir) = runtime_fixture();
+            let socket_path = dir.path().join("burst.ipc");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let options = Options {
+                host: format!("ws://{}", server.local_addr().unwrap()),
+                uuid: "fixture-plugin".into(),
+                registration: "registerPlugin".into(),
+                config: fixture.config_path,
+                ipc: vec![socket_path],
+                oauth: fixture.oauth_endpoint,
+                widget: fixture.widget_endpoint,
+                avatars: fixture.avatar_endpoint,
+            };
+            let plugin = tokio::spawn(run_until(options, std::future::pending()));
+            let (tcp, _) = server.accept().await.unwrap();
+            let mut host = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            host.next().await.unwrap().unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(ipc::read_frame(&mut peer).await.unwrap().0, 0);
+            ipc::write_frame(&mut peer, 1, br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#).await.unwrap();
+            let auth = next_command(&mut peer, "AUTHENTICATE").await;
+            reply(&mut peer, &auth, json!({"scopes":["rpc","messages.read"]})).await;
+            send(&mut host, json!({"event":"willAppear","context":"stats","action":"com.elgato.discord.serverstats","payload":{"settings":{"server":"guild","select-messages":"display"}}})).await;
+            let query = next_command(&mut peer, "GET_CHANNELS").await;
+            assert_eq!(query["args"]["guild_id"], "guild");
+            let channels: Vec<_> = (0..CHANNELS).map(|id| json!({"id": id.to_string(), "type": 0})).collect();
+            reply(&mut peer, &query, json!({"channels": channels})).await;
+
+            let traffic = async {
+                let mut subscribed = HashSet::new();
+                for _ in 0..CHANNELS {
+                    let frame = next_command(&mut peer, "SUBSCRIBE").await;
+                    assert_eq!(frame["evt"], "MESSAGE_CREATE");
+                    let channel = frame["args"]["channel_id"].as_str().unwrap().parse::<usize>().unwrap();
+                    assert!(channel < CHANNELS && subscribed.insert(channel));
+                    reply(&mut peer, &frame, json!({})).await;
+                    let dispatch = json!({"cmd":"DISPATCH","evt":"MESSAGE_CREATE","data":{"channel_id":channel.to_string()}});
+                    ipc::write_frame(&mut peer, 1, &serde_json::to_vec(&dispatch).unwrap()).await.unwrap();
+                }
+            };
+            let ui = async {
+                let mut channel_list_seen = false;
+                let mut message_counts = HashSet::new();
+                while message_counts.len() < CHANNELS || !channel_list_seen {
+                    let event: Value = serde_json::from_str(host.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+                    if event["context"] != "stats" { continue; }
+                    if let Some(channels) = event["payload"]["channels"].as_array() {
+                        assert_eq!(channels.len(), CHANNELS);
+                        channel_list_seen = true;
+                    }
+                    if let Some(image) = event["payload"]["image"].as_str().and_then(|uri| uri.strip_prefix("data:image/svg+xml;base64,")) {
+                        let svg = String::from_utf8(STANDARD.decode(image).unwrap()).unwrap();
+                        if let Some((count, _)) = svg.split_once("<title>Messages: ").and_then(|(_, text)| text.split_once("</title>")) {
+                            let count = count.parse::<usize>().unwrap();
+                            if count != 0 {
+                                assert!(count <= CHANNELS);
+                                message_counts.insert(count);
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::join!(traffic, ui);
+            host.close(None).await.unwrap();
+            plugin.await.unwrap().unwrap();
+        }).await.expect("subscription traffic and all UI updates must finish");
+    }
+
     #[tokio::test]
     async fn repeated_auth_errors_keep_safe_details_without_changing_saved_credentials() {
         let (mut runtime, mut rpc, _host, _dir) = runtime_fixture();
@@ -1058,7 +1559,6 @@ mod integration {
                     None,
                     None,
                 )
-                .await
                 .unwrap();
             let request = queued_frame(&mut rpc).await;
             runtime
@@ -1129,6 +1629,7 @@ mod integration {
         runtime
             .on_oauth(OAuthResult {
                 generation,
+                refresh: false,
                 result: Ok(config::Token {
                     access_token: "candidate-token".into(),
                     refresh_token: "candidate-refresh".into(),
@@ -1163,6 +1664,7 @@ mod integration {
         runtime
             .on_oauth(OAuthResult {
                 generation,
+                refresh: false,
                 result: Ok(config::Token {
                     access_token: "accepted-token".into(),
                     refresh_token: "accepted-refresh".into(),
@@ -1204,7 +1706,6 @@ mod integration {
         }
         runtime
             .request("SUBSCRIBE", json!({}), None, Some("NOTIFICATION_CREATE"))
-            .await
             .unwrap();
         let request = queued_frame(&mut receiver).await;
         runtime.on_rpc(ipc::Event::Frame(json!({"cmd":"SUBSCRIBE","evt":"ERROR","nonce":request["nonce"],"data":{"code":4006}}))).await.unwrap();
@@ -1223,7 +1724,6 @@ mod integration {
                 None,
                 None,
             )
-            .await
             .unwrap();
         let request = queued_frame(&mut receiver).await;
         let pending = &runtime.pending[request["nonce"].as_str().unwrap()];
@@ -1256,5 +1756,204 @@ mod integration {
         peer.await.unwrap();
         assert!(config::load(&runtime.config_path).unwrap().unwrap().enabled);
         assert!(runtime.rpc.is_none());
+    }
+    #[tokio::test]
+    async fn avatar_fetches_coalesce_and_cannot_repaint_after_owner_or_session_changes() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        let (mut runtime, _rpc, mut host, _root) = runtime_fixture();
+        runtime.engine.connection(true);
+        for context in ["face-a", "face-b"] {
+            runtime.on_host(json!({"event":"willAppear","context":context,"action":"com.elgato.discord.channel.voice","payload":{"settings":{"server":"100","channel":"200","icon":"static"}}})).await.unwrap();
+        }
+        runtime.engine.rpc_event(&json!({"cmd":"GET_GUILDS","data":{"guilds":[{"id":"100","icon":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}));
+        runtime.sync_images();
+        assert!(
+            runtime.avatar_tasks.is_empty(),
+            "Images must wait for authentication"
+        );
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        runtime.avatar_endpoint = format!("http://{}", server.local_addr().unwrap());
+        let provider = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|v| v == b"\r\n\r\n") {
+                let mut b = [0; 1024];
+                let n = peer.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&b[..n]);
+            }
+            let request = String::from_utf8(request).unwrap().to_lowercase();
+            assert!(
+                request
+                    .starts_with("get /icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png?size=128 ")
+            );
+            assert!(!request.contains("authorization:") && !request.contains("cookie:"));
+            let mut png = std::io::Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([30, 180, 80, 255])))
+                .write_to(&mut png, ImageFormat::Png)
+                .unwrap();
+            peer.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.get_ref().len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            peer.write_all(png.get_ref()).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), server.accept())
+                    .await
+                    .is_err(),
+                "Same image was fetched twice"
+            );
+        });
+        while host.try_recv().is_ok() {}
+        runtime.authenticated = true;
+        runtime.sync_images();
+        runtime.sync_images();
+        assert_eq!(runtime.avatar_tasks.len(), 1);
+        let result = tokio::time::timeout(Duration::from_secs(3), runtime.avatar_results.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result
+                .image
+                .as_ref()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        runtime.on_avatar(result).await.unwrap();
+        let mut images = 0;
+        while let Ok(event) = host.try_recv() {
+            if event["event"] == "setImage" && event["payload"]["image"].is_string() {
+                images += 1;
+            }
+        }
+        assert_eq!(images, 4, "Both states of both contexts must update");
+        let effects = runtime.engine.tick();
+        runtime.effects(effects).await.unwrap();
+        assert!(host.try_recv().is_err());
+        provider.await.unwrap();
+        // Replacing the owner while an image is pending must invalidate that task,
+        // even if a later action requests the identical CDN key in this session.
+        runtime.engine.rpc_event(&json!({"cmd":"GET_GUILDS","data":{"guilds":[{"id":"100","icon":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}}));
+        runtime.sync_images();
+        let (key, request) = runtime
+            .avatar_tasks
+            .iter()
+            .next()
+            .map(|(k, (id, _))| (k.clone(), *id))
+            .unwrap();
+        let generation = runtime.generation;
+        for context in ["face-a", "face-b"] {
+            runtime
+                .on_host(json!({"event":"willDisappear","context":context}))
+                .await
+                .unwrap();
+        }
+        assert!(runtime.avatar_tasks.is_empty());
+        runtime.on_host(json!({"event":"willAppear","context":"new-face","action":"com.elgato.discord.channel.voice","payload":{"settings":{"server":"100","channel":"200","icon":"static"}}})).await.unwrap();
+        let current = runtime.avatar_tasks[&key].0;
+        assert_ne!(request, current);
+        while host.try_recv().is_ok() {}
+        runtime
+            .on_avatar(AvatarResult {
+                generation,
+                request,
+                key: key.clone(),
+                image: Some("stale-image".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(runtime.avatar_tasks[&key].0, current);
+        assert!(host.try_recv().is_err());
+        runtime.generation += 1;
+        runtime
+            .on_avatar(AvatarResult {
+                generation,
+                request: current,
+                key,
+                image: Some("old-session".into()),
+            })
+            .await
+            .unwrap();
+        assert!(host.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn selected_voice_reply_updates_subscriptions_and_failed_selection_preserves_them() {
+        let (mut runtime, mut rpc, _host, _root) = runtime_fixture();
+        runtime.authenticated = true;
+        runtime.voice_channel = Some("old".into());
+        runtime.engine.connection(true);
+        runtime
+            .request(
+                "SELECT_VOICE_CHANNEL",
+                json!({"channel_id":"new"}),
+                None,
+                None,
+            )
+            .unwrap();
+        let request = queued_frame(&mut rpc).await;
+        runtime.on_rpc(ipc::Event::Frame(json!({"cmd":"SELECT_VOICE_CHANNEL","nonce":request["nonce"],"data":{"id":"new","voice_states":[]}}))).await.unwrap();
+        assert_eq!(runtime.voice_channel.as_deref(), Some("new"));
+        let mut unsubscribe = 0;
+        let mut subscribe = 0;
+        while let Ok(ipc::Command::Frame(frame)) = rpc.try_recv() {
+            if frame["cmd"] == "UNSUBSCRIBE" {
+                assert_eq!(frame["args"]["channel_id"], "old");
+                unsubscribe += 1;
+            }
+            if frame["cmd"] == "SUBSCRIBE" {
+                assert_eq!(frame["args"]["channel_id"], "new");
+                subscribe += 1;
+            }
+        }
+        assert_eq!((unsubscribe, subscribe), (5, 5));
+        runtime
+            .request(
+                "SELECT_VOICE_CHANNEL",
+                json!({"channel_id":"denied"}),
+                None,
+                None,
+            )
+            .unwrap();
+        let request = queued_frame(&mut rpc).await;
+        runtime.on_rpc(ipc::Event::Frame(json!({"cmd":"SELECT_VOICE_CHANNEL","nonce":request["nonce"],"evt":"ERROR","data":{"code":4006}}))).await.unwrap();
+        assert_eq!(runtime.voice_channel.as_deref(), Some("new"));
+        assert!(rpc.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn delayed_selected_channel_query_does_not_undo_a_newer_join() {
+        let (mut runtime, mut rpc, mut host, _root) = runtime_fixture();
+        runtime.authenticated = true;
+        runtime.engine.connection(true);
+        runtime
+            .request("GET_SELECTED_VOICE_CHANNEL", json!({}), None, None)
+            .unwrap();
+        let old = queued_frame(&mut rpc).await;
+        runtime.on_host(json!({"event":"willAppear","context":"voice","action":"com.elgato.discord.channel.voice","payload":{"settings":{"channel":"new"}}})).await.unwrap();
+        runtime
+            .on_rpc(ipc::Event::Frame(
+                json!({"cmd":"DISPATCH","evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"new"}}),
+            ))
+            .await
+            .unwrap();
+        while rpc.try_recv().is_ok() {}
+        while host.try_recv().is_ok() {}
+        runtime.on_rpc(ipc::Event::Frame(json!({"cmd":"GET_SELECTED_VOICE_CHANNEL","nonce":old["nonce"],"data":{"id":"old","voice_states":[]}}))).await.unwrap();
+        assert_eq!(runtime.voice_channel.as_deref(), Some("new"));
+        assert!(rpc.try_recv().is_err());
+        assert!(host.try_recv().is_err());
+        let effects = runtime
+            .engine
+            .host_event(&json!({"event":"sendToPlugin","context":"voice"}));
+        assert!(effects.iter().any(
+            |e| matches!(e,Effect::Host(v) if v["event"]=="setState"&&v["payload"]["state"]==1)
+        ));
     }
 }

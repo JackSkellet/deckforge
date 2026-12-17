@@ -1,6 +1,7 @@
 //! Review staged packages before replacing a managed plugin's files/runtime.
 use super::*;
 use crate::plugin_update::{Backup, Prepared};
+use crate::plugin_version::comparison;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 
@@ -34,25 +35,7 @@ impl Source {
 fn version(manifest: &Value) -> String {
     manifest["Version"].as_str().unwrap_or("Unknown").to_owned()
 }
-fn comparison(old: &str, new: &str) -> &'static str {
-    fn parts(value: &str) -> Option<[u32; 4]> {
-        let fields: Vec<_> = value.split('.').collect();
-        if fields.is_empty() || fields.len() > 4 {
-            return None;
-        }
-        let mut result = [0; 4];
-        for (index, field) in fields.iter().enumerate() {
-            result[index] = field.parse().ok()?;
-        }
-        Some(result)
-    }
-    match (parts(old), parts(new)) {
-        (Some(a), Some(b)) if b > a => "upgrade",
-        (Some(a), Some(b)) if b < a => "downgrade",
-        (Some(_), Some(_)) => "same",
-        _ => "unknown",
-    }
-}
+
 fn runnable(plugin: &Plugin) -> Result<()> {
     let entry = crate::plugin_entry::resolve(&plugin.root, &plugin.manifest)?;
     if entry.kind == crate::plugin_entry::Kind::Node {

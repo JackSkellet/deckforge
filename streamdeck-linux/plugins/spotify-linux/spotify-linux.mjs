@@ -1,5 +1,5 @@
 // Linux controller for the vendor Spotify plugin. Uses the existing session bus.
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const run = promisify(execFile);
 const path = '/org/mpris/MediaPlayer2';
@@ -8,6 +8,7 @@ const properties = 'org.freedesktop.DBus.Properties';
 const missingPlayer = error => /ServiceUnknown|NameHasNoOwner|not provided by any .service|does not exist|not activatable/.test(error.stderr || error.message);
 
 export class SpotifyLinuxController {
+  volumeWrites = Promise.resolve();
   constructor({ execute = run, service = 'org.mpris.MediaPlayer2.spotify' } = {}) {
     this.execute = execute;
     this.service = service;
@@ -63,13 +64,35 @@ export class SpotifyLinuxController {
   prevTrack() { return this.call('Previous'); }
   previousTrack() { return this.prevTrack(); }
   getVolume() { return this.get('Volume').then(value => Math.round(value * 100)); }
-  setVolume(value) { return this.set('Volume', 'd', Math.max(0, Math.min(100, Number(value))) / 100); }
-  async changeVolume(delta = 5) { return this.setVolume(await this.getVolume() + Number(delta)); }
+  queueVolume(operation) {
+    const result = this.volumeWrites.then(operation);
+    this.volumeWrites = result.catch(() => {});
+    return result;
+  }
+  async writeVolume(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) throw new TypeError('Volume must be finite');
+    const volume = Math.max(0, Math.min(100, numeric));
+    await this.set('Volume', 'd', volume / 100);
+    return volume;
+  }
+  setVolume(value) { return this.queueVolume(() => this.writeVolume(value)); }
+  async changeVolume(delta = 5) {
+    const amount = Number(delta);
+    if (!Number.isFinite(amount)) throw new TypeError('Volume must be finite');
+    return this.queueVolume(async () => this.writeVolume(await this.getVolume() + amount));
+  }
   volumeUp() { return this.changeVolume(5); }
   volumeDown() { return this.changeVolume(-5); }
   setShuffling(value) { return this.set('Shuffle', 'b', !!value); }
   setRepeating(value) { return this.set('LoopStatus', 's', value === 'List' ? 'Playlist' : value); }
-  skipBySeconds(seconds = 10) { return this.call('Seek', 'x', Math.round(Number(seconds) * 1e6)); }
+  async skipBySeconds(seconds = 10) {
+    const offset = Math.round(Number(seconds) * 1e6);
+    if (!Number.isSafeInteger(offset)) throw new TypeError('Seek offset must be a finite safe number');
+    await this.call('Seek', 'x', offset);
+    // The vendor state store assigns this result directly to positionSeconds.
+    return Number(await this.get('Position')) / 1e6;
+  }
   skipForward() { return this.skipBySeconds(10); }
   skipBackward() { return this.skipBySeconds(-10); }
   playSpotifyUri(uri) {
@@ -78,7 +101,13 @@ export class SpotifyLinuxController {
   }
   playTrack(uri) { return this.playSpotifyUri(uri); }
   async isSpotifyRunning() { return (await this.getState()).isRunning; }
-  async launchSpotify() { await this.execute('xdg-open', ['spotify:'], { timeout: 5000 }); return true; }
+  launchSpotify() {
+    return new Promise((resolve, reject) => {
+      const child = spawn('xdg-open', ['spotify:'], {stdio: 'ignore', detached: true});
+      child.once('error', reject);
+      child.once('spawn', () => { child.unref(); resolve(true); });
+    });
+  }
   async quit() { await this.bus('call', this.service, path, 'org.mpris.MediaPlayer2', 'Quit'); return true; }
   async getPlaybackState() { return (await this.getState()).player.state; }
   async getCurrentTrack() { return (await this.getState()).currentTrack; }

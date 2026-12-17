@@ -1,14 +1,17 @@
 # Opening Stream Deck files from Linux
 
 Deckforge accepts local `.streamDeckAction`, `.streamDeckProfile`,
-`.streamDeckPlugin` and `.streamDeckIconPack` files from its desktop launcher. Action files populate the action clipboard; select a control
+`.streamDeckPlugin`, `.streamDeckIconPack` and `.streamDeckProfilesBackup` files from its desktop launcher. Action files populate the action clipboard; select a control
 and paste. They do not overwrite the selected control or create a profile.
 Profile files use the existing importer and its device-model compatibility rules.
 Plugin files use the existing validated installer and normal runtime loading;
 unsupported native backends remain visible in Plugins. Icon packs install as inert
 files and become available in Appearance -> Icon library. Package files do not
-replace a canvas control. Duplicate installs fail without overwriting existing
-packages; managed plugin updates remain available through Plugins -> Update.
+replace a canvas control. Opening an already installed icon pack presents the
+existing replacement review with both versions and icon counts. Apply preserves
+the old version in Archived versions; Cancel leaves it installed. Duplicate plugin
+installs still fail without overwriting existing packages; managed plugin updates
+remain available through Plugins -> Update.
 
 The same entry point accepts a local path or percent-encoded `file://` URI:
 
@@ -47,8 +50,8 @@ single-root action-sharing restrictions remain explicit.
 
 `assets/deckforge-mime.xml` declares `application/x-streamdeck-action` and
 `application/x-streamdeck-profile`, `application/x-streamdeck-plugin` and
-`application/x-streamdeck-iconpack` as ZIP subtypes. The installer updates the MIME
-database before desktop caches, advertises all four types in the desktop entry, and
+`application/x-streamdeck-iconpack` and `application/x-streamdeck-backup` as ZIP subtypes. The installer updates the MIME
+database before desktop caches, advertises all five types in the desktop entry, and
 registers defaults only when none exists. Other applications' defaults and the
 existing Stream Deck URI handler are preserved. The distribution includes this XML.
 
@@ -107,3 +110,20 @@ action/profile opening regression also passes after moving the dispatcher.
 
 Physical file-drop acceptance, multi-root action files, update-on-open review,
 official Windows/macOS runtime acceptance and broader parity remain open. A full restart loads file-opening/drop changes into an older running host.
+
+## Backup files
+
+Opening or dropping `.streamDeckProfilesBackup` creates the same reviewed restore
+used by the Profile backups panel. Opening never restores by itself. One pending
+review identity is shared by the picker, desktop opening and drop routing. Reopening
+the unchanged file reuses it; a different file cannot replace it silently. Refresh
+and Cancel check the current identity, and restore rechecks the source hash and
+destination library. The review survives hide/show while consent resets. Cancel
+preserves existing action drafts. The native editor owns this workflow; the legacy
+egui editor reports that backup review requires the native editor.
+
+`tests/native_backup_file_open_interop.py` verifies warm GIO dispatch to the same
+simulated host PID, cold opening, pending review recreation, duplicate/replacement
+handling, retained drafts, synthetic file drop and actual restore confirmation.
+MIME recognition and installer registration checks pass. Actual file-manager drag
+gestures remain user acceptance. Receipts: `target/profile-backups/file-open/`.

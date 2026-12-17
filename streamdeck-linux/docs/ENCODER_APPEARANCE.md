@@ -58,8 +58,23 @@ channel value. Reports/captures are in `target/encoder-assets/native/`.
 
 ## Customize Image
 
-The selected dial now offers Customize background, Remove background and Show
-feedback icon. The cropper provides pointer/keyboard pan, quadratic zoom,
+The selected dial offers Customize background, Remove background and Show
+feedback icon. These same controls are now available for the selected saved dial
+action inside a Dial Stack. Save or revert the container draft first. A child
+crop targets the child's context and prior background reference; removing its
+background or hiding its feedback icon leaves the parent and siblings unchanged.
+The controls are hidden for devices without encoder displays. Parent background
+precedence still applies, so a configured stack background can cover its child's.
+
+The native nested-encoder fixture checks these child controls, blank-dialog Cancel,
+crop draft restoration after window recreation, Set Image, Remove/Undo, saved
+icon visibility and sibling/settings/unknown-field preservation. Restart and
+profile export retain the resulting 200×100 PNG after source deletion. The test
+seeds the selected file in the crop draft; it does not claim native picker or
+physical pointer acceptance. Both top-level and child actions share one frontend
+control component and the existing host transaction.
+
+The cropper provides pointer/keyboard pan, quadratic zoom,
 align-to-width/height, cover/reset, edge snapping and still-frame selection from
 GIF/WebP sources. Arrow keys move one pixel; Shift moves ten. A transparent
 200×100 PNG is produced only when Set Image is pressed. Title and feedback icon

@@ -103,6 +103,8 @@ mod tests {
 #[path = "system_clipboard/mime_reference.rs"]
 mod mime_reference;
 
-#[cfg(test)]
 #[path = "system_clipboard/mime_wayland.rs"]
 mod mime_wayland;
+
+mod mime_x11;
+pub mod restore;

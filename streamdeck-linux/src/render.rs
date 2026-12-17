@@ -3,6 +3,7 @@ use crate::appearance::TitleStyle;
 use anyhow::{Context, Result, ensure};
 use fontdue::{Font, FontSettings};
 use image::{DynamicImage, Rgba, RgbaImage};
+use resvg::tiny_skia;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -25,20 +26,38 @@ pub struct FontInfo {
     pub synthetic_bold: bool,
     pub synthetic_italic: bool,
 }
+/// Keep the exact validated face bytes for vector outlines alongside fontdue's
+/// parsed rasterizer. Both paths use the same collection index and glyph IDs.
+struct Typeface {
+    raster: Font,
+    family: String,
+    shaper: harfrust::ShaperData,
+    data: Vec<u8>,
+    index: u32,
+}
+impl std::ops::Deref for Typeface {
+    type Target = Font;
+    fn deref(&self) -> &Font {
+        &self.raster
+    }
+}
+
 #[derive(Clone)]
 struct ResolvedFont {
-    font: Arc<Font>,
+    font: Arc<Typeface>,
     info: FontInfo,
     bytes: usize,
 }
+type FontKey = (String, String, Option<u16>);
 #[derive(Default)]
 struct FontCache {
-    entries: VecDeque<((String, String), ResolvedFont)>,
+    entries: VecDeque<(FontKey, ResolvedFont)>,
+    pending: HashMap<FontKey, Arc<OnceLock<ResolvedFont>>>,
 }
 #[derive(Clone)]
 pub struct Renderer {
-    font: Arc<Font>,
-    bold_font: Option<Arc<Font>>,
+    font: Arc<Typeface>,
+    bold_font: Option<Arc<Typeface>>,
     fonts: Arc<Mutex<FontCache>>,
 }
 // Native Linux design scaling, not a recovered Windows point-to-pixel formula.
@@ -91,7 +110,30 @@ impl Renderer {
         self.resolve_font(style).info
     }
     fn resolve_font(&self, style: &TitleStyle) -> ResolvedFont {
-        let key = (style.font_family.clone(), style.font_style.clone());
+        self.resolve_font_weight(style, None)
+    }
+    fn feedback_font(&self, weight: u16) -> Arc<Typeface> {
+        // Keep the common faces and explicit startup overrides on the existing
+        // fast path. Other weights use the same bounded matching/font cache.
+        if weight == 400 {
+            return self.font.clone();
+        }
+        if weight == 700
+            && let Some(font) = &self.bold_font
+        {
+            return font.clone();
+        }
+        let style = TitleStyle {
+            font_family: self.font.family.clone(),
+            font_style: if weight >= 600 { "Bold" } else { "Regular" }.into(),
+            ..Default::default()
+        };
+        self.resolve_font_weight(&style, Some(weight)).font
+    }
+    fn resolve_font_weight(&self, style: &TitleStyle, weight: Option<u16>) -> ResolvedFont {
+        let requested_style =
+            weight.map_or_else(|| style.font_style.clone(), |w| format!("weight {w}"));
+        let key = (style.font_family.clone(), requested_style, weight);
         let mut cache = self.fonts.lock().unwrap();
         if let Some(index) = cache.entries.iter().position(|(k, _)| *k == key) {
             let entry = cache.entries.remove(index).unwrap();
@@ -99,118 +141,138 @@ impl Renderer {
             cache.entries.push_back(entry);
             return result;
         }
-        // A cold preview must not hold up cached device rendering during font
-        // discovery or parsing. Concurrent misses may load independently.
+        // Share the work for concurrent misses of the same face. Rendering
+        // cached faces never waits for fontconfig or font parsing.
+        let pending = cache.pending.entry(key.clone()).or_default().clone();
         drop(cache);
-        let result = style
-            .validate()
-            .and_then(|_| {
-                let pattern = crate::appearance::font_pattern(style);
-                let bytes = crate::appearance::fontconfig(
-                    "fc-match",
-                    &[
-                        "--format",
-                        "%{file}\n%{index}\n%{family}\n%{style}\n",
-                        "--",
-                        &pattern,
-                    ],
-                    16384,
-                    Duration::from_millis(350),
-                )?;
-                let text = String::from_utf8(bytes).context("Font match is not UTF-8")?;
-                let mut lines = text.lines();
-                let path = lines
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .context("Font path missing")?;
-                let index: u32 = lines
-                    .next()
-                    .context("Font index missing")?
-                    .parse()
-                    .context("Invalid font index")?;
-                ensure!(
-                    index <= 0xffff,
-                    "Variable-font named instances are not supported by this rasterizer"
-                );
-                let family = lines.next().context("Matched family missing")?.to_owned();
-                let actual_style = lines.next().unwrap_or("Regular").to_owned();
-                let (font, bytes) = load_font(Path::new(path), index)?;
-                let synthetic_bold = style.bold() && !is_bold(&actual_style);
-                let synthetic_italic = style.italic() && !is_italic(&actual_style);
-                let requested = if style.font_family.is_empty() {
-                    "Arial"
-                } else {
-                    &style.font_family
-                };
-                let family_exact = family
-                    .split(',')
-                    .any(|name| name.trim().eq_ignore_ascii_case(requested));
-                let style_exact = equivalent_style(&key.1, &actual_style);
-                let fallback = !family_exact || !style_exact || synthetic_bold || synthetic_italic;
-                let reason = fallback.then(|| {
-                    format!(
-                        "Requested {} {}; using {} {}{}{}",
-                        if style.font_family.is_empty() {
-                            "default (Arial)"
+        let result = pending
+            .get_or_init(|| {
+                style
+                    .validate_face()
+                    .and_then(|_| {
+                        let pattern = weight.map_or_else(
+                            || crate::appearance::font_pattern(style),
+                            |weight| crate::appearance::font_weight_pattern(style, weight),
+                        );
+                        let bytes = crate::appearance::fontconfig(
+                            "fc-match",
+                            &[
+                                "--format",
+                                "%{file}\n%{index}\n%{family}\n%{style}\n",
+                                "--",
+                                &pattern,
+                            ],
+                            16384,
+                            Duration::from_millis(350),
+                        )?;
+                        let text = String::from_utf8(bytes).context("Font match is not UTF-8")?;
+                        let mut lines = text.lines();
+                        let path = lines
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .context("Font path missing")?;
+                        let index: u32 = lines
+                            .next()
+                            .context("Font index missing")?
+                            .parse()
+                            .context("Invalid font index")?;
+                        ensure!(
+                            index <= 0xffff,
+                            "Variable-font named instances are not supported by this rasterizer"
+                        );
+                        let family = lines.next().context("Matched family missing")?.to_owned();
+                        let actual_style = lines.next().unwrap_or("Regular").to_owned();
+                        let (font, bytes) = load_font(Path::new(path), index)?;
+                        let synthetic_bold =
+                            weight.is_none() && style.bold() && !is_bold(&actual_style);
+                        let synthetic_italic = style.italic() && !is_italic(&actual_style);
+                        let requested = if style.font_family.is_empty() {
+                            "Arial"
                         } else {
                             &style.font_family
-                        },
-                        key.1,
-                        family,
-                        actual_style,
-                        if synthetic_bold {
-                            " with synthetic bold"
+                        };
+                        let family_exact = family
+                            .split(',')
+                            .any(|name| name.trim().eq_ignore_ascii_case(requested));
+                        let style_exact =
+                            weight.is_some() || equivalent_style(&key.1, &actual_style);
+                        let fallback =
+                            !family_exact || !style_exact || synthetic_bold || synthetic_italic;
+                        let reason = fallback.then(|| {
+                            format!(
+                                "Requested {} {}; using {} {}{}{}",
+                                if style.font_family.is_empty() {
+                                    "default (Arial)"
+                                } else {
+                                    &style.font_family
+                                },
+                                key.1,
+                                family,
+                                actual_style,
+                                if synthetic_bold {
+                                    " with synthetic bold"
+                                } else {
+                                    ""
+                                },
+                                if synthetic_italic {
+                                    " with synthetic italic"
+                                } else {
+                                    ""
+                                }
+                            )
+                        });
+                        Ok(ResolvedFont {
+                            font: Arc::new(font),
+                            bytes,
+                            info: FontInfo {
+                                requested_family: style.font_family.clone(),
+                                requested_style: style.font_style.clone(),
+                                resolved_family: family,
+                                resolved_style: actual_style,
+                                fallback,
+                                reason,
+                                synthetic_bold,
+                                synthetic_italic,
+                            },
+                        })
+                    })
+                    .unwrap_or_else(|error| {
+                        let font = if style.bold() {
+                            self.bold_font.as_ref().unwrap_or(&self.font).clone()
                         } else {
-                            ""
-                        },
-                        if synthetic_italic {
-                            " with synthetic italic"
-                        } else {
-                            ""
+                            self.font.clone()
+                        };
+                        let family = font.name().unwrap_or("configured fallback font").to_owned();
+                        let actual_bold = is_bold(&family);
+                        let actual_italic = is_italic(&family);
+                        ResolvedFont {
+                            font,
+                            bytes: 0,
+                            info: FontInfo {
+                                requested_family: style.font_family.clone(),
+                                requested_style: style.font_style.clone(),
+                                resolved_family: family,
+                                resolved_style: if actual_bold { "Bold" } else { "Regular" }.into(),
+                                fallback: true,
+                                reason: Some(format!(
+                                    "{error:#}; using the configured fallback font"
+                                )),
+                                synthetic_bold: style.bold() && !actual_bold,
+                                synthetic_italic: style.italic() && !actual_italic,
+                            },
                         }
-                    )
-                });
-                Ok(ResolvedFont {
-                    font: Arc::new(font),
-                    bytes,
-                    info: FontInfo {
-                        requested_family: style.font_family.clone(),
-                        requested_style: style.font_style.clone(),
-                        resolved_family: family,
-                        resolved_style: actual_style,
-                        fallback,
-                        reason,
-                        synthetic_bold,
-                        synthetic_italic,
-                    },
-                })
+                    })
             })
-            .unwrap_or_else(|error| {
-                let font = if style.bold() {
-                    self.bold_font.as_ref().unwrap_or(&self.font).clone()
-                } else {
-                    self.font.clone()
-                };
-                let family = font.name().unwrap_or("configured fallback font").to_owned();
-                let actual_bold = is_bold(&family);
-                let actual_italic = is_italic(&family);
-                ResolvedFont {
-                    font,
-                    bytes: 0,
-                    info: FontInfo {
-                        requested_family: style.font_family.clone(),
-                        requested_style: style.font_style.clone(),
-                        resolved_family: family,
-                        resolved_style: if actual_bold { "Bold" } else { "Regular" }.into(),
-                        fallback: true,
-                        reason: Some(format!("{error:#}; using the configured fallback font")),
-                        synthetic_bold: style.bold() && !actual_bold,
-                        synthetic_italic: style.italic() && !actual_italic,
-                    },
-                }
-            });
+            .clone();
         let mut cache = self.fonts.lock().unwrap();
-        // Reuse a result another caller inserted while this font was loading.
+        if cache
+            .pending
+            .get(&key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &pending))
+        {
+            cache.pending.remove(&key);
+        }
+        // Another waiter may have already published this result.
         if let Some(index) = cache.entries.iter().position(|(k, _)| *k == key) {
             let entry = cache.entries.remove(index).unwrap();
             let result = entry.1.clone();
@@ -251,10 +313,15 @@ impl Renderer {
         let scale = height as f32 / 120.0;
         let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
         if let Some(background) = background {
-            let image = background
-                .resize_exact(width, height, image::imageops::FilterType::Triangle)
-                .to_rgba8();
-            image::imageops::overlay(&mut canvas, &image, 0, 0);
+            let resized;
+            let image = if background.width() == width && background.height() == height {
+                background
+            } else {
+                resized =
+                    background.resize_exact(width, height, image::imageops::FilterType::Triangle);
+                &resized
+            };
+            image::imageops::overlay(&mut canvas, image, 0, 0);
         }
         let defaults = TitleStyle::default();
         let style = if style.validate().is_ok() {
@@ -269,8 +336,12 @@ impl Renderer {
                 title,
                 style,
                 &font,
-                style.font_size * TITLE_SCALE * scale,
-                4. * scale,
+                TitlePaint {
+                    size: style.font_size * TITLE_SCALE * scale,
+                    margin: 4. * scale,
+                    overflow_mode: None,
+                    outline: true,
+                },
             );
         }
         DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(canvas).to_rgb8())
@@ -314,10 +385,15 @@ impl Renderer {
         let (width, height) = crate::layout::canvas_size(layout);
         let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
         if let Some(background) = background {
-            let pixels = background
-                .resize_exact(width, height, image::imageops::FilterType::Lanczos3)
-                .to_rgba8();
-            image::imageops::overlay(&mut canvas, &pixels, 0, 0);
+            let resized;
+            let pixels = if background.width() == width && background.height() == height {
+                background
+            } else {
+                resized =
+                    background.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+                &resized
+            };
+            image::imageops::overlay(&mut canvas, pixels, 0, 0);
         }
         for item in items {
             if item["enabled"].as_bool() == Some(false) {
@@ -364,8 +440,12 @@ impl Renderer {
                                 &text,
                                 style,
                                 &font,
-                                style.font_size * TITLE_SCALE,
-                                1.,
+                                TitlePaint {
+                                    size: style.font_size * TITLE_SCALE,
+                                    margin: 1.,
+                                    overflow_mode: item["text-overflow"].as_str(),
+                                    outline: false,
+                                },
                             );
                         }
                     } else {
@@ -388,18 +468,14 @@ impl Renderer {
     fn layout_text(&self, layer: &mut RgbaImage, text: &str, item: &Value) -> Result<()> {
         // Fontdue supplies glyph rasterization only. Alignment and clipping belong
         // to our renderer, and cannot leak into a neighboring dial or layout item.
-        let font = if number(&item["font"]["weight"]).unwrap_or(400.) >= 600. {
-            self.bold_font.as_ref().unwrap_or(&self.font)
-        } else {
-            &self.font
-        };
+        let weight = number(&item["font"]["weight"])
+            .unwrap_or(400.)
+            .clamp(100., 1000.)
+            .round() as u16;
+        let resolved_font = self.feedback_font(weight);
+        let font = &resolved_font;
         let size = number(&item["font"]["size"]).unwrap_or(16.).clamp(1., 200.) as f32;
         let color = Paint::parse(item["color"].as_str().unwrap_or("white"))?;
-        let width = |s: &str| {
-            s.chars()
-                .map(|c| font.metrics(c, size).advance_width)
-                .sum::<f32>()
-        };
         let lines: Vec<_> = text.lines().take(100).collect();
         let line_height = font
             .horizontal_line_metrics(size)
@@ -413,51 +489,63 @@ impl Renderer {
         let top = (layer.height() as f32 - height) / 2.;
         for (line_number, line) in lines.into_iter().enumerate() {
             // Limit work for untrusted plugin strings; the visible item is <=200px.
-            let mut line: String = line.chars().take(4096).collect();
-            let overflow = width(&line) > layer.width() as f32;
+            let text: String = line.chars().take(4096).collect();
+            let mut line = shape_line(font, &text, size);
+            let overflow = line.width > layer.width() as f32;
             if overflow && item["text-overflow"] == "ellipsis" {
-                while !line.is_empty() && width(&line) + width("…") > layer.width() as f32 {
-                    line.pop();
-                }
-                line.push('…');
+                line = elide_line(font, &text, size, layer.width() as f32, &line);
             }
-            let text_width = width(&line);
-            let mut x = match item["alignment"].as_str().unwrap_or("center") {
+            let text_width = line.width;
+            let start = match item["alignment"].as_str().unwrap_or("center") {
                 "left" => 0.,
                 "right" => layer.width() as f32 - text_width,
                 _ => (layer.width() as f32 - text_width) / 2.,
             };
             let baseline = top + line_number as f32 * line_height + ascent;
-            for ch in line.chars() {
-                let (m, bitmap) = font.rasterize(ch, size);
-                for row in 0..m.height {
-                    for col in 0..m.width {
-                        let px = x.floor() as i32 + m.xmin + col as i32;
-                        let py = baseline.round() as i32 + row as i32 - m.ymin - m.height as i32;
-                        if px < 0
-                            || py < 0
-                            || px >= layer.width() as i32
-                            || py >= layer.height() as i32
-                        {
-                            continue;
+            for glyph in &line.glyphs {
+                let x = start + glyph.x;
+                let glyph_baseline = baseline - glyph.y;
+                let m = font.metrics_indexed(glyph.id, size);
+                let left = x.floor() as i32 + m.xmin;
+                let top = glyph_baseline.round() as i32 - m.ymin - m.height as i32;
+                // Measuring a clipped glyph is cheap; allocating/rasterizing its
+                // bitmap is not. Keep clipping independent of alignment/kerning.
+                if left < layer.width() as i32
+                    && left + m.width as i32 > 0
+                    && top < layer.height() as i32
+                    && top + m.height as i32 > 0
+                {
+                    let (_, bitmap) = font.rasterize_indexed(glyph.id, size);
+                    for row in 0..m.height {
+                        for col in 0..m.width {
+                            let px = x.floor() as i32 + m.xmin + col as i32;
+                            let py = glyph_baseline.round() as i32 + row as i32
+                                - m.ymin
+                                - m.height as i32;
+                            if px < 0
+                                || py < 0
+                                || px >= layer.width() as i32
+                                || py >= layer.height() as i32
+                            {
+                                continue;
+                            }
+                            let mut rgba = color.at(px as f64 / layer.width().max(1) as f64);
+                            let mut alpha = bitmap[row * m.width + col] as f32 / 255.;
+                            if overflow && item["text-overflow"] == "fade" {
+                                alpha *= ((layer.width() as f32 - px as f32) / size).clamp(0., 1.);
+                            }
+                            rgba[3] = (rgba[3] as f32 * alpha).round() as u8;
+                            blend(layer, px as u32, py as u32, rgba);
                         }
-                        let mut rgba = color.at(px as f64 / layer.width().max(1) as f64);
-                        let mut alpha = bitmap[row * m.width + col] as f32 / 255.;
-                        if overflow && item["text-overflow"] == "fade" {
-                            alpha *= ((layer.width() as f32 - px as f32) / size).clamp(0., 1.);
-                        }
-                        rgba[3] = (rgba[3] as f32 * alpha).round() as u8;
-                        blend(layer, px as u32, py as u32, rgba);
                     }
                 }
-                x += m.advance_width;
             }
         }
         Ok(())
     }
 }
 
-fn load_font(path: &Path, index: u32) -> Result<(Font, usize)> {
+fn load_font(path: &Path, index: u32) -> Result<(Typeface, usize)> {
     let resolved = path.canonicalize().context("Resolve font path")?;
     let file = std::fs::File::options()
         .read(true)
@@ -475,7 +563,7 @@ fn load_font(path: &Path, index: u32) -> Result<(Font, usize)> {
     ensure!(bytes.len() <= MAX_FONT_BYTES, "Font exceeds 32 MiB");
     let length = bytes.len();
     let font = Font::from_bytes(
-        bytes,
+        bytes.as_slice(),
         FontSettings {
             collection_index: index,
             ..FontSettings::default()
@@ -489,7 +577,37 @@ fn load_font(path: &Path, index: u32) -> Result<(Font, usize)> {
         }),
         "Font has no supported outline glyphs"
     );
-    Ok((font, length))
+    let family = ttf_parser::Face::parse(&bytes, index)
+        .ok()
+        .and_then(|face| {
+            [
+                ttf_parser::name_id::TYPOGRAPHIC_FAMILY,
+                ttf_parser::name_id::FAMILY,
+            ]
+            .into_iter()
+            .find_map(|id| {
+                face.names()
+                    .into_iter()
+                    .filter(|name| name.name_id == id)
+                    .find_map(|name| name.to_string())
+            })
+        })
+        .or_else(|| font.name().map(str::to_owned))
+        .unwrap_or_else(|| "sans-serif".into());
+    let face = harfrust::FontRef::from_index(&bytes, index).context("Read shaping font")?;
+    let shaper = harfrust::ShaperData::new(&face);
+    // Retained source bytes count against the same cache budget as the existing
+    // parsed-font estimate. The default fallback faces are shared, not copied.
+    Ok((
+        Typeface {
+            raster: font,
+            family,
+            shaper,
+            data: bytes,
+            index,
+        },
+        length * 2,
+    ))
 }
 fn is_bold(style: &str) -> bool {
     let s = style.to_ascii_lowercase();
@@ -507,14 +625,223 @@ fn equivalent_style(requested: &str, actual: &str) -> bool {
     };
     requested.eq_ignore_ascii_case(actual) || (regular(requested) && regular(actual))
 }
+struct PositionedGlyph {
+    id: u16,
+    x: f32,
+    y: f32,
+    cluster: usize,
+}
+struct ShapedLine {
+    glyphs: Vec<PositionedGlyph>,
+    width: f32,
+}
+
+/// Shape a horizontal line using the same font bytes as glyph rasterization.
+/// Glyph IDs, mark offsets, kerning and substitutions must travel together.
+fn shape_line(font: &Typeface, text: &str, size: f32) -> ShapedLine {
+    let face = harfrust::FontRef::from_index(&font.data, font.index)
+        .expect("font was validated before caching");
+    let shaper = font.shaper.shaper(&face).build();
+    let mut buffer = harfrust::UnicodeBuffer::new();
+    buffer.push_str(text);
+    // This renderer's existing horizontal LTR layout remains the contract.
+    // Mixed-direction paragraph layout and per-character fallback are separate.
+    buffer.set_direction(harfrust::Direction::LeftToRight);
+    buffer.guess_segment_properties();
+    let output = shaper.shape(buffer, harfrust::ShapeOptions::default());
+    let scale = size / shaper.units_per_em() as f32;
+    let mut pen = 0.;
+    let glyphs = output
+        .glyph_infos()
+        .iter()
+        .zip(output.glyph_positions())
+        .map(|(info, pos)| {
+            let glyph = PositionedGlyph {
+                id: info.glyph_id as u16,
+                x: pen + pos.x_offset as f32 * scale,
+                y: pos.y_offset as f32 * scale,
+                cluster: info.cluster as usize,
+            };
+            pen += pos.x_advance as f32 * scale;
+            glyph
+        })
+        .collect();
+    ShapedLine { glyphs, width: pen }
+}
+
+/// Fit whole shaped clusters, so an accent or ligature is never split from its
+/// base. Shape the visible prefix with its ellipsis to retain contextual spacing.
+/// Binary search bounds fallback work instead of repeatedly trimming a long tail.
+fn elide_line(
+    font: &Typeface,
+    text: &str,
+    size: f32,
+    available: f32,
+    full: &ShapedLine,
+) -> ShapedLine {
+    let mut cuts = vec![0];
+    cuts.extend(
+        full.glyphs
+            .iter()
+            .map(|g| g.cluster)
+            .filter(|&i| i < text.len()),
+    );
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut result = shape_line(font, "…", size);
+    let mut low = 1;
+    let mut high = cuts.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let candidate = shape_line(font, &format!("{}…", &text[..cuts[mid]]), size);
+        if candidate.width <= available {
+            result = candidate;
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    result
+}
+
+struct TitlePaint<'a> {
+    size: f32,
+    margin: f32,
+    overflow_mode: Option<&'a str>,
+    outline: bool,
+}
+
 fn paint_title(
     layer: &mut RgbaImage,
     text: &str,
     style: &TitleStyle,
     resolved: &ResolvedFont,
-    size: f32,
-    margin: f32,
+    paint: TitlePaint<'_>,
 ) {
+    let thickness = if style.outline_thickness < 0 {
+        2
+    } else {
+        style.outline_thickness
+    };
+    if !paint.outline || thickness == 0 {
+        paint_title_content(layer, text, style, resolved, &paint, None);
+        return;
+    }
+    let Ok(face) = ttf_parser::Face::parse(&resolved.font.data, resolved.font.index) else {
+        paint_title_content(layer, text, style, resolved, &paint, None);
+        return;
+    };
+    // Width is a centered stroke, scaled with physical key height. Bound extreme
+    // imported integers to four canvas dimensions to keep path geometry finite;
+    // keep the original metadata unchanged for round-trip export.
+    let width = (thickness as f32 * layer.height() as f32 / 72.)
+        .min(layer.width().max(layer.height()) as f32 * 4.);
+    let mut outline = TitleOutline {
+        face,
+        path: tiny_skia::PathBuilder::new(),
+        width,
+    };
+    let mut fill = RgbaImage::new(layer.width(), layer.height());
+    paint_title_content(&mut fill, text, style, resolved, &paint, Some(&mut outline));
+    if let Some(path) = outline.path.finish()
+        && let Some(mut mask) = tiny_skia::Pixmap::new(layer.width(), layer.height())
+    {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(255, 255, 255, 255);
+        mask.stroke_path(
+            &path,
+            &paint,
+            &tiny_skia::Stroke {
+                width,
+                line_cap: tiny_skia::LineCap::Square,
+                line_join: tiny_skia::LineJoin::Bevel,
+                ..Default::default()
+            },
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        for (x, y, _) in fill.enumerate_pixels() {
+            let alpha = mask.data()[((y * layer.width() + x) * 4 + 3) as usize];
+            if alpha > 0 {
+                blend(
+                    layer,
+                    x,
+                    y,
+                    [30, 30, 30, ((u16::from(alpha) * 180 + 127) / 255) as u8],
+                );
+            }
+        }
+    }
+    // Stroke the complete text path before filling any glyph. This also keeps
+    // overlapping lines and synthetic bold strokes behind all of the title.
+    image::imageops::overlay(layer, &fill, 0, 0);
+}
+
+struct TitleOutline<'a> {
+    face: ttf_parser::Face<'a>,
+    path: tiny_skia::PathBuilder,
+    width: f32,
+}
+struct GlyphPath<'a> {
+    path: &'a mut tiny_skia::PathBuilder,
+    scale: f32,
+    x: f32,
+    baseline: f32,
+    italic: bool,
+}
+impl GlyphPath<'_> {
+    fn point(&self, x: f32, y: f32) -> (f32, f32) {
+        let shear = if self.italic {
+            y * self.scale * 0.2
+        } else {
+            0.
+        };
+        (
+            self.x + x * self.scale + shear,
+            self.baseline - y * self.scale,
+        )
+    }
+}
+impl ttf_parser::OutlineBuilder for GlyphPath<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.point(x, y);
+        self.path.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.point(x, y);
+        self.path.line_to(x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x1, y1) = self.point(x1, y1);
+        let (x, y) = self.point(x, y);
+        self.path.quad_to(x1, y1, x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x1, y1) = self.point(x1, y1);
+        let (x2, y2) = self.point(x2, y2);
+        let (x, y) = self.point(x, y);
+        self.path.cubic_to(x1, y1, x2, y2, x, y);
+    }
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+fn paint_title_content(
+    layer: &mut RgbaImage,
+    text: &str,
+    style: &TitleStyle,
+    resolved: &ResolvedFont,
+    paint: &TitlePaint<'_>,
+    mut outline: Option<&mut TitleOutline<'_>>,
+) {
+    let TitlePaint {
+        size,
+        margin,
+        overflow_mode,
+        ..
+    } = *paint;
+    let stroke_radius = outline.as_ref().map_or(0., |o| o.width / 2.);
     // Keep blank lines and deterministic line boxes. Work is bounded independently
     // of the visible clipping; off-canvas glyphs are never rasterized.
     let text: String = text.chars().take(4096).collect();
@@ -537,41 +864,76 @@ fn paint_title(
     };
     for (line_index, line) in lines.iter().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let mut width = 0.;
-        let mut previous = None;
-        for ch in line.chars() {
-            if let Some(prev) = previous {
-                width += font.horizontal_kern(prev, ch, size).unwrap_or(0.);
-            }
-            width += font.metrics(ch, size).advance_width;
-            previous = Some(ch);
+        let mut shaped = shape_line(font, line, size);
+        let overflows = shaped.width + bold as f32 > layer.width() as f32;
+        if overflows && overflow_mode == Some("ellipsis") {
+            shaped = elide_line(
+                font,
+                line,
+                size,
+                layer.width() as f32 - bold as f32,
+                &shaped,
+            );
         }
+        let width = shaped.width;
+        let fade = overflows && overflow_mode == Some("fade");
+        let edge = layer.width() as f32;
+        let opacity = |x: i32| {
+            if fade {
+                ((edge - x as f32) / size).clamp(0., 1.)
+            } else {
+                1.
+            }
+        };
         let baseline = top + line_index as f32 * line_height + ascent;
-        if baseline + size < 0. || baseline - size * 2. > layer.height() as f32 {
+        if baseline + size + stroke_radius < 0.
+            || baseline - size * 2. - stroke_radius > layer.height() as f32
+        {
             continue;
         }
-        let mut pen = (layer.width() as f32 - width - bold as f32) / 2.;
-        let start = pen;
-        previous = None;
-        for ch in line.chars() {
-            if let Some(prev) = previous {
-                pen += font.horizontal_kern(prev, ch, size).unwrap_or(0.);
-            }
-            previous = Some(ch);
-            let m = font.metrics(ch, size);
+        let start = (layer.width() as f32 - width - bold as f32) / 2.;
+        for glyph in &shaped.glyphs {
+            let pen = start + glyph.x;
+            let glyph_baseline = baseline - glyph.y;
+            let m = font.metrics_indexed(glyph.id, size);
             let left = pen.floor() as i32 + m.xmin;
-            let top = baseline.round() as i32 - m.ymin - m.height as i32;
+            let top = glyph_baseline.round() as i32 - m.ymin - m.height as i32;
             let shear_extent = if resolved.info.synthetic_italic {
                 size * 0.3
             } else {
                 0.
             };
+            if let Some(outline) = outline.as_mut()
+                && left as f32 + m.width as f32 + bold as f32 + shear_extent + stroke_radius >= 0.
+                && left as f32 - shear_extent - stroke_radius < layer.width() as f32
+                && top as f32 + m.height as f32 + stroke_radius >= 0.
+                && top as f32 - stroke_radius < layer.height() as f32
+            {
+                for offset in 0..=bold {
+                    let mut builder = GlyphPath {
+                        path: &mut outline.path,
+                        scale: size / outline.face.units_per_em() as f32,
+                        x: pen.floor()
+                            + offset as f32
+                            + if resolved.info.synthetic_italic {
+                                (baseline - glyph_baseline.round()) * 0.2
+                            } else {
+                                0.
+                            },
+                        baseline: glyph_baseline.round(),
+                        italic: resolved.info.synthetic_italic,
+                    };
+                    outline
+                        .face
+                        .outline_glyph(ttf_parser::GlyphId(glyph.id), &mut builder);
+                }
+            }
             if left as f32 + m.width as f32 + bold as f32 + shear_extent >= 0.
                 && left as f32 - shear_extent < layer.width() as f32
                 && top + m.height as i32 >= 0
                 && top < layer.height() as i32
             {
-                let (_, bitmap) = font.rasterize(ch, size);
+                let (_, bitmap) = font.rasterize_indexed(glyph.id, size);
                 for row in 0..m.height {
                     let y = top + row as i32;
                     if y < 0 || y >= layer.height() as i32 {
@@ -594,18 +956,32 @@ fn paint_title(
                                     layer,
                                     x as u32,
                                     y as u32,
-                                    [color[0], color[1], color[2], alpha],
+                                    [
+                                        color[0],
+                                        color[1],
+                                        color[2],
+                                        (alpha as f32 * opacity(x)).round() as u8,
+                                    ],
                                 );
                             }
                         }
                     }
                 }
             }
-            pen += m.advance_width;
         }
         if style.font_underline && width > 0. {
             let y = (baseline + size * 0.08).round() as i32;
             let thickness = (size / 16.).round().clamp(1., 5.) as i32;
+            if let Some(outline) = outline.as_mut()
+                && let Some(rect) = tiny_skia::Rect::from_ltrb(
+                    start.floor(),
+                    y as f32,
+                    (start + width + bold as f32).ceil(),
+                    (y + thickness) as f32,
+                )
+            {
+                outline.path.push_rect(rect);
+            }
             for row in y..y + thickness {
                 if row < 0 || row >= layer.height() as i32 {
                     continue;
@@ -613,6 +989,8 @@ fn paint_title(
                 for col in (start.floor() as i32).max(0)
                     ..((start + width + bold as f32).ceil() as i32).min(layer.width() as i32)
                 {
+                    let mut color = color;
+                    color[3] = (color[3] as f32 * opacity(col)).round() as u8;
                     blend(layer, col as u32, row as u32, color);
                 }
             }
@@ -804,6 +1182,36 @@ fn bar_shape(x: u32, y: u32, w: u32, h: u32, subtype: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_cache_retains_negative_results_with_bounded_entries() {
+        let renderer = Renderer::load().unwrap();
+        let style = TitleStyle {
+            font_style: "unknown style".into(),
+            ..Default::default()
+        };
+        let first = renderer.resolve_font(&style);
+        let second = renderer.resolve_font(&style);
+        assert!(first.info.fallback);
+        assert!(Arc::ptr_eq(&first.font, &second.font));
+        {
+            let cache = renderer.fonts.lock().unwrap();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(cache.pending.is_empty());
+            assert_eq!(cache.entries[0].1.bytes, 0);
+        }
+        for index in 0..16 {
+            renderer.resolve_font(&TitleStyle {
+                font_family: format!("Fixture {index}"),
+                ..style.clone()
+            });
+        }
+        let cache = renderer.fonts.lock().unwrap();
+        assert_eq!(cache.entries.len(), 12);
+        assert!(cache.pending.is_empty());
+        assert_eq!(cache.entries.back().unwrap().0.0, "Fixture 15");
+    }
+
     use image::RgbImage;
     use serde_json::json;
 
@@ -889,6 +1297,7 @@ mod tests {
         let mut style = TitleStyle {
             font_family: "DejaVu Sans".into(),
             title_color: "#00ff00".into(),
+            outline_thickness: 0, // This test isolates fill color from the dark outline.
             font_size: 12.,
             ..TitleStyle::default()
         };
@@ -918,6 +1327,184 @@ mod tests {
     }
 
     #[test]
+    fn canonically_equivalent_accented_titles_render_identically() {
+        let renderer = Renderer::new().unwrap();
+        let style = TitleStyle {
+            font_family: "DejaVu Sans".into(),
+            font_size: 22.,
+            title_alignment: "middle".into(),
+            ..Default::default()
+        };
+        for (composed, decomposed) in [
+            ("Café", "Cafe\u{301}"),
+            ("Åse", "A\u{30a}se"),
+            ("office", "o\u{fb03}ce"),
+            ("é\u{323}", "e\u{301}\u{323}"),
+        ] {
+            assert_eq!(
+                renderer.key_styled(composed, None, &style),
+                renderer.key_styled(decomposed, None, &style),
+                "Canonical spelling changed pixels: {composed}"
+            );
+        }
+    }
+
+    #[test]
+    fn shaped_feedback_preserves_accents_across_overflow_and_font_styles() {
+        let renderer = Renderer::new().unwrap();
+        let layout = json!({"id":"accented-feedback","items":[
+            {"key":"title","type":"text","rect":[0,0,90,100],"font":{"size":24}},
+            {"key":"neighbor","type":"pixmap","rect":[100,0,100,100],"background":"red"}
+        ]});
+        let plain = "Café Åse ".repeat(50);
+        let decomposed = "Cafe\u{301} A\u{30a}se ".repeat(50);
+        for mode in ["clip", "fade", "ellipsis"] {
+            for style in [
+                None,
+                Some(TitleStyle {
+                    font_family: "DejaVu Sans".into(),
+                    font_style: "Bold Italic".into(),
+                    font_size: 24.,
+                    font_underline: true,
+                    title_alignment: "middle".into(),
+                    ..Default::default()
+                }),
+            ] {
+                let draw = |text| {
+                    renderer
+                        .dial_layout_styled(
+                            "",
+                            &json!({"title":{"value":text,"text-overflow":mode}}),
+                            &layout,
+                            &HashMap::new(),
+                            style.as_ref(),
+                        )
+                        .unwrap()
+                };
+                let image = draw(&plain);
+                assert_eq!(image, draw(&decomposed), "Accents differ for {mode}");
+                assert_eq!(image.to_rgb8().get_pixel(150, 50).0, [255, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsis_keeps_whole_accent_and_ligature_clusters() {
+        let renderer = Renderer::new().unwrap();
+        let font = renderer.resolve_font(&TitleStyle {
+            font_family: "DejaVu Sans".into(),
+            ..Default::default()
+        });
+        for cluster in ["e\u{301}\u{323}", "ffi"] {
+            let text = cluster.repeat(20);
+            let full = shape_line(&font.font, &text, 24.);
+            let expected = shape_line(&font.font, &format!("{cluster}…"), 24.);
+            let fitted = elide_line(&font.font, &text, 24., expected.width + 0.1, &full);
+            assert_eq!(fitted.width, expected.width);
+            let positions = |line: &ShapedLine| {
+                line.glyphs
+                    .iter()
+                    .map(|g| (g.id, g.x, g.y))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(positions(&fitted), positions(&expected));
+        }
+    }
+
+    #[test]
+    fn key_outlines_have_distinct_widths_default_fallback_and_translucent_dark_color() {
+        let renderer = Renderer::new().unwrap();
+        let white = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 120, Rgba([255; 4])));
+        let mut style = TitleStyle {
+            font_family: "DejaVu Sans".into(),
+            font_size: 24.,
+            title_alignment: "middle".into(),
+            outline_thickness: 0,
+            ..Default::default()
+        };
+        let draw = |style: &TitleStyle| renderer.key_styled("READ", Some(&white), style).to_rgb8();
+        assert!(draw(&style).pixels().all(|p| p.0 == [255; 3]));
+        let mut counts = vec![];
+        for width in [1, 2, 4] {
+            style.outline_thickness = width;
+            let image = draw(&style);
+            counts.push(image.pixels().filter(|p| p.0[0] < 220).count());
+            // 30 at alpha 180 over 255 is about 96: never an opaque black halo.
+            assert!(
+                image
+                    .pixels()
+                    .all(|p| p.0[0] >= 95 && p.0[0] == p.0[1] && p.0[1] == p.0[2])
+            );
+            if width == 4 {
+                assert!(image.pixels().any(|p| (95..=97).contains(&p.0[0])));
+            }
+        }
+        assert!(counts[0] > 0 && counts[0] < counts[1] && counts[1] < counts[2]);
+        style.outline_thickness = 2;
+        let default = draw(&style);
+        for width in [-1, i32::MIN] {
+            style.outline_thickness = width;
+            assert_eq!(draw(&style), default);
+        }
+        style.outline_thickness = 4;
+        style.title_color = "#00ff00".into();
+        assert!(
+            draw(&style).pixels().any(|p| p.0 == [0, 255, 0]),
+            "Outline must remain behind opaque fill"
+        );
+    }
+
+    #[test]
+    fn outlined_multiline_styled_titles_scale_and_clip_without_changing_dial_feedback() {
+        let renderer = Renderer::new().unwrap();
+        let white = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 120, Rgba([255; 4])));
+        let mut style = TitleStyle {
+            font_family: "DejaVu Sans".into(),
+            font_style: "Bold Italic".into(),
+            font_size: 16.,
+            font_underline: true,
+            title_alignment: "middle".into(),
+            outline_thickness: 4,
+            ..Default::default()
+        };
+        let text = "AB\n\nCD";
+        let mut counts = vec![];
+        for size in [(72, 72), (144, 144), (144, 112)] {
+            let image = renderer
+                .key_styled_size(text, Some(&white), &style, size)
+                .to_rgb8();
+            assert_eq!(image.dimensions(), size);
+            counts.push(image.pixels().filter(|p| p.0[0] < 220).count());
+        }
+        assert!(counts[1] > counts[0] * 3 && counts[2] > counts[0]);
+        let underlined = renderer.key_styled(text, Some(&white), &style);
+        style.font_underline = false;
+        assert_ne!(renderer.key_styled(text, Some(&white), &style), underlined);
+        let layout = json!({"id":"outline-boundary","items":[{"key":"title","type":"text","rect":[0,0,200,100],"background":"white"}]});
+        let feedback = renderer
+            .dial_layout_styled(text, &json!({}), &layout, &HashMap::new(), Some(&style))
+            .unwrap();
+        style.outline_thickness = 0;
+        assert_eq!(
+            renderer
+                .dial_layout_styled(text, &json!({}), &layout, &HashMap::new(), Some(&style))
+                .unwrap(),
+            feedback
+        );
+        // Keep extreme imported widths and offscreen text bounded, including underlines.
+        style.outline_thickness = i32::MAX;
+        style.font_underline = true;
+        let long = "W".repeat(4096);
+        assert_eq!(
+            renderer
+                .key_styled(&long, Some(&white), &style)
+                .to_rgb8()
+                .dimensions(),
+            (120, 120)
+        );
+    }
+
+    #[test]
     fn font_styles_render_distinctly_and_missing_family_reports_cached_fallback() {
         let renderer = Renderer::new().unwrap();
         let mut style = TitleStyle {
@@ -935,6 +1522,167 @@ mod tests {
         assert!(first.info.fallback && first.info.reason.is_some());
         assert!(!first.info.resolved_family.is_empty());
         assert!(Arc::ptr_eq(&first.font, &second.font));
+    }
+
+    #[test]
+    fn feedback_font_weight_uses_light_regular_and_bold_faces() {
+        let renderer = Renderer::new().unwrap();
+        let layout = json!({"id":"weights","items":[{"key":"status","type":"text","rect":[0,0,200,100],"value":"Aa Bb","font":{"size":32}}]});
+        let draw = |weight| {
+            renderer
+                .dial_layout(
+                    "",
+                    &json!({"status":{"font":{"weight":weight}}}),
+                    &layout,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .to_rgb8()
+        };
+        let light = draw(200);
+        let regular = draw(400);
+        let bold = draw(700);
+        assert_ne!(light, regular, "Light weight was reduced to regular");
+        assert_ne!(regular, bold);
+        let ink = |image: &RgbImage| image.pixels().map(|p| u64::from(p[0])).sum::<u64>();
+        assert!(ink(&light) < ink(&regular) && ink(&regular) < ink(&bold));
+    }
+
+    #[test]
+    fn feedback_weight_keeps_user_title_overrides_and_neighbors() {
+        let renderer = Renderer::new().unwrap();
+        let layout = json!({"id":"weighted-title","items":[
+            {"key":"title","type":"text","rect":[0,0,200,45],"value":"User title","font":{"size":22}},
+            {"key":"status","type":"text","rect":[0,50,200,50],"value":"Weight","font":{"size":28}}
+        ]});
+        let style = TitleStyle {
+            font_family: "DejaVu Serif".into(),
+            font_size: 18.,
+            font_style: "Italic".into(),
+            ..Default::default()
+        };
+        let draw = |title, body| {
+            renderer
+                .dial_layout_styled(
+                    "",
+                    &json!({"title":{"font":{"weight":title}},"status":{"font":{"weight":body}}}),
+                    &layout,
+                    &HashMap::new(),
+                    Some(&style),
+                )
+                .unwrap()
+                .to_rgb8()
+        };
+        let light = draw(200, 200);
+        let changed_title = draw(900, 200);
+        let bold = draw(900, 900);
+        assert_eq!(
+            light, changed_title,
+            "Layout weight overrode user's title font"
+        );
+        assert_ne!(light, bold);
+        for y in 0..50 {
+            for x in 0..200 {
+                assert_eq!(light.get_pixel(x, y), bold.get_pixel(x, y));
+            }
+        }
+        assert!(Arc::ptr_eq(&renderer.font, &renderer.feedback_font(400)));
+        assert!(Arc::ptr_eq(
+            renderer.bold_font.as_ref().unwrap(),
+            &renderer.feedback_font(700)
+        ));
+    }
+
+    #[test]
+    fn long_feedback_text_keeps_visible_prefix_and_clips_each_overflow_mode() {
+        let renderer = Renderer::new().unwrap();
+        let layout = json!({"id":"feedback","items":[
+            {"key":"status","type":"text","rect":[10,5,80,45],"font":{"size":18},"alignment":"left","background":"#123456"},
+            {"key":"neighbor","type":"pixmap","rect":[100,5,95,45],"background":"red"}
+        ]});
+        let draw = |text: &str, mode: &str| {
+            renderer
+                .dial_layout(
+                    "",
+                    &json!({"status":{"value":text,"text-overflow":mode}}),
+                    &layout,
+                    &HashMap::new(),
+                )
+                .unwrap()
+                .to_rgb8()
+        };
+        let long = "A".repeat(4096);
+        let short = "A".repeat(20);
+        let mut frames = Vec::new();
+        for mode in ["clip", "fade", "ellipsis"] {
+            let image = draw(&long, mode);
+            assert_eq!(
+                image,
+                draw(&short, mode),
+                "Offscreen suffix changed visible {mode} text"
+            );
+            assert_eq!(image.get_pixel(150, 25).0, [255, 0, 0]);
+            assert_eq!(image.get_pixel(5, 25).0, [0, 0, 0]);
+            frames.push(image);
+        }
+        assert_ne!(frames[0], frames[1]);
+        assert_ne!(frames[0], frames[2]);
+        assert_eq!(draw("Hi", "clip"), draw("Hi", "ellipsis"));
+    }
+    #[test]
+    fn styled_layout_titles_honor_overflow_without_changing_background_or_neighbors() {
+        let renderer = Renderer::new().unwrap();
+        let layout = json!({"id":"overflow","items":[
+            {"key":"title","type":"text","rect":[10,5,80,45],"background":"#123456","text-overflow":"clip"},
+            {"key":"neighbor","type":"text","rect":[100,5,95,45],"value":"Unchanged","color":"red"}
+        ]});
+        let style = TitleStyle {
+            font_family: "DejaVu Sans".into(),
+            font_size: 18.,
+            title_alignment: "middle".into(),
+            font_underline: true,
+            ..TitleStyle::default()
+        };
+        let draw = |text: &str, mode: &str, style: &TitleStyle| {
+            renderer
+                .dial_layout_styled(
+                    "",
+                    &json!({"title":{"value":text,"text-overflow":mode}}),
+                    &layout,
+                    &HashMap::new(),
+                    Some(style),
+                )
+                .unwrap()
+                .to_rgb8()
+        };
+        let text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let clip = draw(text, "clip", &style);
+        let ellipsis = draw(text, "ellipsis", &style);
+        let fade = draw(text, "fade", &style);
+        assert!(clip != ellipsis, "Styled title discarded ellipsis mode");
+        assert!(clip != fade, "Styled title discarded fade mode");
+        for (x, y, pixel) in clip.enumerate_pixels() {
+            if !(10..90).contains(&x) || !(5..50).contains(&y) {
+                assert_eq!(*pixel, *ellipsis.get_pixel(x, y));
+                assert_eq!(*pixel, *fade.get_pixel(x, y));
+            }
+            // Fading only applies near the overflowing edge; item background
+            // stays unchanged, including where no glyph was drawn.
+            if x < 60 {
+                assert_eq!(*pixel, *fade.get_pixel(x, y));
+            }
+            if pixel.0 == [0x12, 0x34, 0x56] {
+                assert_eq!(*pixel, *fade.get_pixel(x, y));
+            }
+        }
+        let short = draw("Hi", "clip", &style);
+        assert!(short == draw("Hi", "ellipsis", &style));
+        assert!(short == draw("Hi", "fade", &style));
+        let hidden = TitleStyle {
+            show_title: false,
+            ..style
+        };
+        assert!(draw(text, "clip", &hidden) == draw(text, "fade", &hidden));
     }
 
     #[test]

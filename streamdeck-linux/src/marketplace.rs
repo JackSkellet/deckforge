@@ -8,7 +8,10 @@ use std::{
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -17,14 +20,23 @@ use std::{
 use url::Url;
 
 const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductKind {
+    #[default]
+    Plugin,
+    IconPack,
+}
 #[derive(Default, Serialize)]
 pub struct State {
+    pub updates: crate::marketplace_updates::State,
     pub busy: bool,
     pub authenticated: Option<bool>,
     pub account: Option<String>,
     pub message: String,
     pub error: Option<String>,
     pub pending: Option<uuid::Uuid>,
+    pub pending_kind: ProductKind,
     pub review: Option<serde_json::Value>,
 }
 
@@ -101,30 +113,29 @@ pub fn session(
     running: impl Fn() -> bool,
 ) -> Result<BrowserReply> {
     let profile = state.join("marketplace/browser");
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut reply = tempfile::NamedTempFile::new_in(state.join("marketplace"))?;
+    reply
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut command = Command::new("/proc/self/exe");
+    command.process_group(0);
     command
         .arg("marketplace-browser")
         .arg("--profile")
         .arg(profile)
         .arg("--operation")
-        .arg(operation);
+        .arg(operation)
+        .arg("--reply-file")
+        .arg(reply.path());
     if let Some(id) = variant {
         command.arg("--variant").arg(id.to_string());
     }
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("Open Marketplace browser")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("Marketplace response pipe missing")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.take(65537).read_to_end(&mut bytes).map(|_| bytes)
-    });
     let deadline = Instant::now() + Duration::from_secs(660);
     let status = loop {
         match child.try_wait() {
@@ -133,7 +144,9 @@ pub fn session(
                 std::thread::sleep(Duration::from_millis(100))
             }
             _ => {
-                let _ = child.kill();
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
                 let _ = child.wait();
                 break Err(anyhow::anyhow!(
                     "Marketplace request cancelled or timed out"
@@ -141,13 +154,12 @@ pub fn session(
             }
         }
     };
-    let bytes = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Marketplace browser response failed"))??;
     ensure!(
         status?.success(),
         "Marketplace browser could not finish. Retry sign-in from Preferences."
     );
+    let mut bytes = Vec::new();
+    (&mut reply).take(65537).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= 65536,
         "Marketplace browser response exceeded its limit"
@@ -213,7 +225,7 @@ pub fn download(
             total.is_none_or(|n| n <= MAX_DOWNLOAD),
             "Marketplace package exceeds 128 MiB"
         );
-        let path = directory.join("plugin.streamDeckPlugin");
+        let path = directory.join("package.zip");
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)

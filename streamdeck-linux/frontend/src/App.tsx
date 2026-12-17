@@ -1,3 +1,4 @@
+import { MissingPlugin } from "./MissingPlugin";
 import { PinOptions } from "./PinOptions";
 import {
   useCallback,
@@ -19,6 +20,7 @@ import {
   editAppearance,
   hasAppearanceEdits,
   sourceOf,
+  projectSavedSlot,
   isContainer,
   STACK,
   LOGIC,
@@ -38,8 +40,12 @@ import { ActionEdit, isEditingTarget } from "./ActionEdit";
 import { CommandOutput } from "./CommandOutput";
 import { TypingAccess } from "./TypingAccess";
 import { AppearanceEditor } from "./Appearance";
+import { ChildAppearance, findChild, type ChildAppearanceEdit } from "./ChildAppearance";
 import { ImageCropper } from "./ImageCropper";
+import { EncoderAppearanceControls } from "./EncoderAppearanceControls";
 import { IconLibrary } from "./IconLibrary";
+import { IconComposer } from "./IconComposer";
+import { ProfileBackups } from "./ProfileBackups";
 import { ActionFileChooser } from "./ActionFileChooser";
 import type { CropEdit } from "./crop";
 import { DeviceCanvas, canvasStyle } from "./DeviceCanvas";
@@ -67,6 +73,7 @@ import {
 import {
   exportTextDrafts,
   clearDeviceFormDrafts,
+  clearTextDrafts,
   importTextDrafts,
   hasTextDrafts,
   exportFormDrafts,
@@ -81,6 +88,49 @@ import {
 } from "./fileDrop";
 import { SmartProfiles, type SmartDraft } from "./SmartProfiles";
 import "./style.css";
+import "./editor-shell.css";
+function EditorIcon({
+  name,
+}: {
+  name: "mixer" | "plugins" | "settings" | "profile" | "search" | "assets" | "sidebar";
+}) {
+  const paths = {
+    sidebar: "M2 3h16v14H2zM7 3v14",
+    mixer: "M4 3v14m6-14v14m6-14v14M1 7h6m0 6h6m0-8h6",
+    plugins:
+      "M7 3V1m6 2V1M4 7H2m2 6H2m14-6h2m-2 6h2M7 17v2m6-2v2M4 3h12v14H4zM7 7h6v6H7z",
+    settings: "M3 5h14M3 15h14M7 2v6m6 4v6",
+    profile: "M3 4h5l2 2h7v11H3z",
+    search: "M14 14l4 4M15 9a6 6 0 1 1-12 0 6 6 0 0 1 12 0",
+    assets: "M3 3h6v6H3zm8 0h6v6h-6zM3 11h6v6H3zm8 0h6v6h-6z",
+  };
+  return (
+    <svg
+      className="editor-icon"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={paths[name]} />
+    </svg>
+  );
+}
+function BrandMark() {
+  return (
+    <span className="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <rect x="3" y="3" width="7" height="7" rx="1.6" />
+        <rect x="14" y="3" width="7" height="7" rx="1.6" />
+        <rect x="3" y="14" width="7" height="7" rx="1.6" />
+        <rect x="14" y="14" width="7" height="7" rx="1.6" />
+      </svg>
+    </span>
+  );
+}
 export const containsDesktopTyping = (slot: Slot): boolean =>
   (slot.uuid === "com.elgato.streamdeck.system.text" && slot.settings?.isTypingMode === true) ||
   [...(slot.multi_children ?? []).flat(), ...(slot.trigger_children ?? []).filter((s): s is Slot => !!s), ...(slot.stack_children ?? [])].some(containsDesktopTyping);
@@ -89,20 +139,23 @@ function ActionIcon({ action }: { action: Action | undefined }) {
   const key = `${action?.uuid}:${action?.icon_generation ?? 0}`;
   const [src, setSrc] = useState<string | null>(iconCache.get(key) ?? null);
   useEffect(() => {
-    let live = true;
+    const controller = new AbortController();
     setSrc(iconCache.get(key) ?? null);
     if (action && !iconCache.has(key))
       request<string | null>("action_icon", {
         uuid: action.uuid,
         generation: action.icon_generation,
-      })
+      }, controller.signal)
         .then((value) => {
+          if (controller.signal.aborted) return;
+          if (iconCache.size >= 256 && !iconCache.has(key))
+            iconCache.delete(iconCache.keys().next().value!);
           iconCache.set(key, value);
-          if (live) setSrc(value);
+          setSrc(value);
         })
         .catch(() => {});
     return () => {
-      live = false;
+      controller.abort();
     };
   }, [key]);
   return src ? (
@@ -112,6 +165,11 @@ function ActionIcon({ action }: { action: Action | undefined }) {
       {action?.name.slice(0, 1) ?? "+"}
     </span>
   );
+}
+function pruneCleanDrafts(drafts: Record<string, Draft>) {
+  return Object.fromEntries(Object.entries(drafts).filter(([, draft]) =>
+    draft.dirty || (draft.appearanceState !== undefined && draft.appearanceState !== draft.baseState),
+  ));
 }
 const defaultSelection = { controller: "Keypad" as Controller, index: 0 };
 export default function App() {
@@ -139,11 +197,20 @@ export default function App() {
     setSelections((previous) => ({ ...previous, [owner]: value }));
   }
   const [selectingDevice, setSelectingDevice] = useState(false);
+  const [profilesCollapsed, setProfilesCollapsed] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [childAppearance, setChildAppearance] = useState<ChildAppearanceEdit | null>(null);
   const [search, setSearch] = useState("");
+  const [collapsedCategories, setCollapsedCategories] = useState<string[]>([]);
+  const [searchCollapse, setSearchCollapse] = useState<{query: string; categories: string[]}>({query: "", categories: []});
+  function changeSearch(value: string) {
+    const query = value.trim().toLocaleLowerCase();
+    setSearch(value);
+    setSearchCollapse(previous => previous.query === query ? previous : {query, categories: []});
+  }
   const [filter, setFilter] = useState<Controller | "All">("All");
   const [panel, setPanel] = useState<
-    "plugins" | "preferences" | "logs" | "mixer" | "icons" | null
+    "plugins" | "preferences" | "logs" | "mixer" | "icons" | "composer" | "backups" | null
   >(null);
   const [libraryEdit, setLibraryEdit] = useState<{
     kind: "profile" | "page";
@@ -164,30 +231,67 @@ export default function App() {
   const form = useRef<HTMLFormElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [booted, setBooted] = useState(false);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [dismissedBackupReview, setDismissedBackupReview] = useState<string>();
+  const [resetKey, setResetKey] = useState(0);
+  const latestSnapshot = useRef<Snapshot | null>(null);
+  const snapshotPush = useRef(0);
+  const persistTimer = useRef<number | undefined>(undefined);
   const [textRevision, setTextRevision] = useState(0);
   const onError = useCallback((e: unknown) => {
     setError(e instanceof Error ? e.message : String(e));
   }, []);
   const accept = useCallback((next: Snapshot) => {
+    latestSnapshot.current = next;
     setSnapshot(next);
+    const activeProfile = next.library.active_profile;
+    const activePage = next.library.active_page;
+    const profiles = new Map(next.library.profiles.map((profile) => [profile.id, profile]));
+    const visible = new Map(next.slots.map((slot) => [slot.context, slot]));
     setDrafts((prev) => {
       let changed = false;
       const result = { ...prev };
-      for (const slot of next.slots) {
-        const draft = reconcileDraft(prev[slot.context], slot);
-        if (draft !== prev[slot.context]) {
+      for (const [context, existing] of Object.entries(prev)) {
+        const slot = visible.get(context);
+        const owner = existing.owner;
+        const profile = owner ? profiles.get(owner.profile) : undefined;
+        if (!slot && owner?.device === next.device &&
+          ((profile?.pin_page !== owner.page && !profile?.pages.some((page) => page.id === owner.page)) ||
+            (owner.profile === activeProfile && owner.page === activePage))) {
+          delete result[context];
           changed = true;
-          result[slot.context] = draft;
+        } else if (slot) {
+          const draft = reconcileDraft(existing, slot);
+          if (draft !== existing || !owner) {
+            result[context] = {
+              ...draft,
+              owner: owner ?? {
+                device: next.device,
+                profile: activeProfile,
+                page: (slot.pinned && profiles.get(activeProfile)?.pin_page) || activePage,
+              },
+            };
+            changed = true;
+          }
         }
       }
       return changed ? result : prev;
     });
   }, []);
+  const refreshSnapshot = useCallback(async () => {
+    const before = snapshotPush.current;
+    const next = await request<Snapshot>("snapshot");
+    if (snapshotPush.current !== before && latestSnapshot.current)
+      return latestSnapshot.current;
+    accept(next);
+    return next;
+  }, [accept]);
   useEffect(() => {
     let live = true;
     let latest: Snapshot | null = null;
     let ready = false;
     const stop = window.deckforge?.onSnapshot((s) => {
+      snapshotPush.current++;
       latest = s;
       if (live && ready) accept(s);
     });
@@ -198,19 +302,23 @@ export default function App() {
       .then(([s, state]) => {
         if (!live) return;
         if (state) {
-          if (state.drafts) setDrafts(state.drafts);
+          if (state.drafts) setDrafts(pruneCleanDrafts(state.drafts));
           if (state.selections) setSelections(state.selections);
           else if (state.selected)
             setSelections({ [s.device]: state.selected });
           if (typeof state.search === "string") setSearch(state.search);
+          if (typeof state.profilesCollapsed === "boolean") setProfilesCollapsed(state.profilesCollapsed);
+          if (Array.isArray(state.collapsedCategories))
+            setCollapsedCategories(state.collapsedCategories.filter((value: unknown): value is string => typeof value === "string"));
           if (["All", "Keypad", "Encoder", "Neo"].includes(state.filter))
             setFilter(state.filter);
           importTextDrafts(state.textDrafts);
           importFormDrafts(state.formDrafts);
-          if (["plugins", "preferences", "logs", "mixer", "icons"].includes(state.panel))
+          if (["plugins", "preferences", "logs", "mixer", "icons", "composer", "backups"].includes(state.panel))
             setPanel(state.panel);
           if (state.copyProfile) setCopyProfile(state.copyProfile);
           if (state.cropEdit) setCropEdit(state.cropEdit);
+          if (state.childAppearance) setChildAppearance(state.childAppearance);
           if (state.smartEdit) setSmartEdit(state.smartEdit);
           if (state.actionFileChoice) setActionFileChoice(state.actionFileChoice);
           if (state.libraryEdit)
@@ -222,26 +330,28 @@ export default function App() {
         ready = true;
         accept(latest ?? s);
         setBooted(true);
-        requestAnimationFrame(() =>
-          window.dispatchEvent(new CustomEvent("deckforge-ready")),
-        );
+        requestAnimationFrame(() => {
+          if (live) window.dispatchEvent(new CustomEvent("deckforge-ready"));
+        });
       })
-      .catch(onError);
+      .catch((error) => { if (live) onError(error); });
     return () => {
       live = false;
       stop?.();
     };
-  }, [accept, onError]);
+  }, [accept, bootAttempt, onError]);
   useEffect(() => {
     const changed = () => setTextRevision((v) => v + 1);
     window.addEventListener("deckforge-draft-change", changed);
     return () => window.removeEventListener("deckforge-draft-change", changed);
   }, []);
-  const uiState = {
-    drafts,
+  const stateForPersistence = () => ({
+    drafts: pruneCleanDrafts(drafts),
     selected,
     selections,
+    profilesCollapsed,
     search,
+    collapsedCategories,
     filter,
     textDrafts: exportTextDrafts(),
     formDrafts: exportFormDrafts(),
@@ -249,16 +359,24 @@ export default function App() {
     libraryEdit,
     copyProfile,
     cropEdit,
+    childAppearance,
     smartEdit,
     actionFileChoice,
-  };
+  });
   useEffect(() => {
-    if (booted) void request("ui_state_set", { state: uiState }).catch(onError);
+    if (!booted) return;
+    persistTimer.current = window.setTimeout(() => {
+      persistTimer.current = undefined;
+      void request("ui_state_set", { state: stateForPersistence() }).catch(onError);
+    }, 150);
+    return () => window.clearTimeout(persistTimer.current);
   }, [
     drafts,
     selected,
     selections,
+    profilesCollapsed,
     search,
+    collapsedCategories,
     filter,
     booted,
     textRevision,
@@ -266,6 +384,7 @@ export default function App() {
     libraryEdit,
     copyProfile,
     cropEdit,
+    childAppearance,
     smartEdit,
     actionFileChoice,
     onError,
@@ -283,23 +402,24 @@ export default function App() {
       const message = await request<string | null>(cancel ? "action_file_cancel" : "action_file_choose", {
         id: pending.id, ...(cancel ? {} : { root: actionFileChoice?.id === pending.id ? actionFileChoice.root : 0 }),
       });
-      accept(await request<Snapshot>("snapshot"));
+      await refreshSnapshot();
       setNotice(message || "Action import cancelled.");
     } catch (error) { onError(error); } finally { setEditBusy(false); }
   }
   async function prepareActionFile(path: string, device: string, destination: RecordValue) {
     const message = await request<string>("action_file_prepare", { path, device, destination });
-    accept(await request<Snapshot>("snapshot")); setError(""); setNotice(message);
+    await refreshSnapshot(); setError(""); setNotice(message);
   }
   async function hide() {
     try {
-      await request("ui_state_set", { state: uiState });
+      window.clearTimeout(persistTimer.current);
+      await request("ui_state_set", { state: stateForPersistence() });
       await request("window", { action: "hide" });
     } catch (e) {
       onError(e);
     }
   }
-  const run = useCallback(
+  const runSnapshot = useCallback(
     async (payload: RecordValue, capturedDevice = currentDevice) => {
       try {
         setError("");
@@ -307,27 +427,41 @@ export default function App() {
         if (payload.command === "device_forget") {
           const device = payload.device ?? capturedDevice;
           clearDeviceFormDrafts(device);
+          setDrafts((previous) => Object.fromEntries(
+            Object.entries(previous).filter(([, draft]) => draft.owner?.device !== device),
+          ));
           setSelections((previous) => {
             const next = { ...previous };
             delete next[device];
             return next;
           });
         }
-        accept(await request<Snapshot>("snapshot"));
+        const fresh = await refreshSnapshot();
         if (payload.command === "device_forget")
           document
             .querySelector<HTMLButtonElement>(
               '[aria-label="Close Preferences"]',
             )
             ?.focus();
-        return true;
+        return fresh;
       } catch (e) {
         onError(e);
-        return false;
+        return null;
       }
     },
-    [accept, onError, currentDevice],
+    [refreshSnapshot, onError, currentDevice],
   );
+  const run = useCallback(async (payload: RecordValue, device?: string) =>
+    !!await runSnapshot(payload, device), [runSnapshot]);
+  async function runEdit(payload: RecordValue, device = currentDevice) {
+    if (editBusy || saving) return false;
+    setEditBusy(true);
+    try {
+      return await run(payload, device);
+    } finally {
+      setEditBusy(false);
+    }
+  }
   async function selectDevice(device: string) {
     if (device === currentDevice || selectingDevice) return;
     setSelectingDevice(true);
@@ -360,14 +494,25 @@ export default function App() {
   }, [
     snapshot?.device,
     snapshot?.device_model,
+    snapshot?.library.active_profile,
+    snapshot?.library.active_page,
+    !!slot,
     snapshot?.device_geometry?.keys,
     snapshot?.device_geometry?.dials,
     selected.controller,
     selected.index,
     filter,
   ]);
+  const draftFor = (target: Slot) => ({
+    ...reconcileDraft(undefined, target),
+    owner: snapshot ? {
+      device: currentDevice,
+      profile: snapshot.library.active_profile,
+      page: (target.pinned && snapshot.library.profiles.find((p) => p.id === snapshot.library.active_profile)?.pin_page) || snapshot.library.active_page,
+    } : undefined,
+  });
   const draft = slot
-    ? (drafts[slot.context] ?? reconcileDraft(undefined, slot))
+    ? (drafts[slot.context] ?? draftFor(slot))
     : undefined;
   const action = snapshot?.actions.find((a) => a.uuid === slot?.uuid);
   const profile = snapshot?.library.profiles.find(
@@ -460,10 +605,11 @@ export default function App() {
     }
   }
   function change(patch: Partial<Draft>) {
-    if (!slot) return;
-    const rendered = draft ?? reconcileDraft(undefined, slot);
+    if (!slot || !draft) return;
+    const rendered = draft;
+    const live = latestSnapshot.current?.slots.find((candidate) => candidate.context === slot.context);
     setDrafts((prev) => {
-      const latest = prev[slot.context] ?? rendered;
+      const latest = reconcileDraft(prev[slot.context] ?? rendered, live ?? slot);
       const edit = Object.hasOwn(patch, "settings")
         ? {
             ...patch,
@@ -520,18 +666,36 @@ export default function App() {
     const historyGroup = newId();
     setSaving(true);
     try {
-      for (const payload of saveRequests(
-        target,
-        savingDraft,
-        action?.user_title_enabled !== false,
-      )) {
-        if (!(await run({ ...payload, history_group: historyGroup }))) return;
+      const requests = saveRequests(target, savingDraft, action?.user_title_enabled !== false);
+      if (!requests.length) {
+        setDrafts((prev) => ({
+          ...prev,
+          [target.context]: finishSave(prev[target.context], savingDraft, target),
+        }));
       }
-      setDrafts((prev) => ({
-        ...prev,
-        [target.context]: finishSave(prev[target.context], savingDraft),
-      }));
+      let savedSlot = target;
+      setError("");
+      for (const [index, payload] of requests.entries()) {
+        await command({ ...payload, history_group: historyGroup }, currentDevice);
+        const fresh = await refreshSnapshot().catch((error) => {
+          onError(error);
+          return null;
+        });
+        // Native snapshots show only the selected page and device.
+        savedSlot = fresh?.slots.find((candidate) => candidate.context === target.context)
+          ?? projectSavedSlot(savedSlot, payload);
+        const authoritative = savedSlot;
+        setDrafts((prev) => ({
+          ...prev,
+          [target.context]: finishSave(
+            prev[target.context], savingDraft, authoritative,
+            index === requests.length - 1 && prev[target.context]?.revision === savingDraft.revision ? undefined : payload,
+          ),
+        }));
+      }
       setNotice("Action saved");
+    } catch (error) {
+      onError(error);
     } finally {
       setSaving(false);
     }
@@ -665,12 +829,19 @@ export default function App() {
       )
     )
       return false;
+    if (payload.command === "child_transfer") {
+      const source = snapshot?.slots.find(s => s.context === payload.source_context);
+      if (!source) { onError(new Error("Drag source is no longer on this page.")); return false; }
+      if (!savedOnly(source.context, payload.copy ? "copying this action" : "moving this action")) return false;
+    }
     setEditBusy(true);
     try {
       const applied = await run(payload);
       if (applied)
         setNotice(
-          payload.command === "child_paste"
+          payload.command === "child_transfer"
+            ? (payload.copy ? "Copied action into container" : "Moved action into container")
+            : payload.command === "child_paste"
             ? "Pasted action"
             : payload.command === "slot_cut"
               ? "Action cut. Select a destination and paste."
@@ -705,7 +876,17 @@ export default function App() {
       setEditBusy(false);
     }
   }
-  const nativeDropTarget = useNativeFileDrop(dropFile, onError);
+  const incomingBackupReview = snapshot?.pending_backup_review;
+  const backupReview = dismissedBackupReview && incomingBackupReview?.review_id === dismissedBackupReview
+    ? null : incomingBackupReview;
+  useEffect(() => {
+    if (backupReview) setPanel("backups");
+  }, [backupReview?.review_id]);
+  const dropHandler = useRef(dropFile);
+  useLayoutEffect(() => { dropHandler.current = dropFile; });
+  const handleDrop = useCallback((file: DroppedFile, target: DropControl | null) =>
+    dropHandler.current(file, target), []);
+  const nativeDropTarget = useNativeFileDrop(handleDrop, onError);
   async function dropFile(file: DroppedFile, target: DropControl | null) {
     if (!snapshot || editBusy || saving)
       throw new Error(
@@ -742,7 +923,7 @@ export default function App() {
           path: file.path,
           device,
         });
-        accept(await request<Snapshot>("snapshot"));
+        await refreshSnapshot();
         setError("");
         setNotice(message);
       } finally {
@@ -933,7 +1114,7 @@ export default function App() {
       return;
     }
     if (
-      await run({
+      await runEdit({
         command: "assign",
         controller: target.controller,
         index: target.index,
@@ -987,16 +1168,14 @@ export default function App() {
   if (!snapshot)
     return (
       <main className="loading">
-        <div className="brand-mark">D</div>
+        <BrandMark />
         <h1>Deckforge</h1>
         <p role={error ? "alert" : "status"}>
           {error || "Connecting to your device and plugins…"}
         </p>
         {error && (
           <button
-            onClick={() =>
-              request<Snapshot>("snapshot").then(accept).catch(onError)
-            }
+            onClick={() => { setError(""); setBootAttempt((attempt) => attempt + 1); }}
           >
             Retry connection
           </button>
@@ -1013,6 +1192,17 @@ export default function App() {
   const overflow = outsideControls(snapshot);
   const archivedOverflow = snapshot.overflow_slots ?? [];
   const categories = [...new Set(visible.map((a) => a.category))];
+  const categoryQuery = search.trim().toLocaleLowerCase();
+  const closedCategories = categoryQuery
+    ? searchCollapse.query === categoryQuery ? searchCollapse.categories : []
+    : collapsedCategories;
+  const allCategoriesClosed = categories.length > 0 && categories.every(category => closedCategories.includes(category));
+  function toggleCategory(category: string) {
+    const toggle = (values: string[]) => values.includes(category)
+      ? values.filter(value => value !== category) : [...values, category];
+    if (categoryQuery) setSearchCollapse(previous => ({query: categoryQuery, categories: toggle(previous.query === categoryQuery ? previous.categories : [])}));
+    else setCollapsedCategories(toggle);
+  }
   const slotButton = (controller: Controller, index: number) => {
     const target = { controller, index };
     const item = snapshot.slots.find(
@@ -1090,7 +1280,7 @@ export default function App() {
           // custom type remains the only payload accepted by our drop handler.
           event.dataTransfer.setData("text/plain", item.name || item.uuid);
           event.dataTransfer.effectAllowed = "copyMove";
-          setSelected(target);
+          // Keep the open container inspector available as a drop destination.
         }}
         onDragOver={(e) => {
           if (
@@ -1168,8 +1358,15 @@ export default function App() {
   return (
     <div className="application">
       <header className="app-header">
+        <button type="button" className="profiles-toggle"
+          aria-label={profilesCollapsed ? "Show profiles and tools" : "Hide profiles and tools"}
+          title={profilesCollapsed ? "Show profiles and tools" : "Hide profiles and tools"}
+          aria-expanded={!profilesCollapsed} aria-controls="profile-library"
+          onClick={() => setProfilesCollapsed(value => !value)}>
+          <EditorIcon name="sidebar" />
+        </button>
         <div className="brand">
-          <span className="brand-mark">D</span>
+          <BrandMark />
           <strong>Deckforge</strong>
           <span className="platform-label">LINUX</span>
         </div>
@@ -1203,12 +1400,34 @@ export default function App() {
           </label>
         </div>
         <div className="header-tools">
-          <button onClick={() => setPanel("mixer")}>Audio mixer</button>
-          <button onClick={() => setPanel("plugins")}>
-            Plugins <span className="count">{snapshot.plugins.length}</span>
+          <button aria-label="Audio mixer" title="Audio mixer" onClick={() => setPanel("mixer")}>
+            <EditorIcon name="mixer" />
+            <span className="header-label">Audio mixer</span>
           </button>
-          <button onClick={() => setPanel("preferences")}>Preferences</button>
-          {(snapshot?.typing_status?.phase === "typing" || snapshot?.typing_status?.phase === "stopping") && <button type="button" aria-label="Stop desktop typing" disabled={snapshot.typing_status.phase === "stopping"} onClick={() => request("command", { command: "text_typing_disable" }).catch(onError)}>Stop typing</button>}
+          <button aria-label={`Plugins ${snapshot.plugins.length}`} title="Plugins" onClick={() => setPanel("plugins")}>
+            <EditorIcon name="plugins" />
+            <span className="header-label">Plugins</span>
+            <span className="count">{snapshot.plugins.length}</span>
+          </button>
+          <button aria-label="Preferences" title="Preferences" onClick={() => setPanel("preferences")}>
+            <EditorIcon name="settings" />
+            <span className="header-label">Preferences</span>
+          </button>
+          {(snapshot?.typing_status?.phase === "typing" ||
+            snapshot?.typing_status?.phase === "stopping") && (
+            <button
+              type="button"
+              aria-label="Stop desktop typing"
+              disabled={snapshot.typing_status.phase === "stopping"}
+              onClick={() =>
+                request("command", { command: "text_typing_disable" }).catch(
+                  onError,
+                )
+              }
+            >
+              Stop typing
+            </button>
+          )}
           <button
             title="Keep running in background"
             aria-label="Hide Deckforge"
@@ -1249,8 +1468,8 @@ export default function App() {
           </button>
         </div>
       )}
-      <div className="workspace">
-        <aside className="profile-sidebar">
+      <div className="workspace" data-profiles-collapsed={profilesCollapsed}>
+        <aside id="profile-library" hidden={profilesCollapsed} className="profile-sidebar" aria-label="Profile library">
           <div className="section-heading">
             <h2>Profiles</h2>
             <button
@@ -1276,7 +1495,7 @@ export default function App() {
                   "profile-item " + (p.id === profile?.id ? "active" : "")
                 }
                 aria-current={p.id === profile?.id ? "page" : undefined}
-                disabled={p.compatible === false}
+                disabled={p.compatible === false || editBusy || saving}
                 title={
                   p.compatible === false
                     ? `This profile requires ${p.device_name ?? p.device_model ?? "another device model"}. Its controls are preserved.`
@@ -1285,7 +1504,7 @@ export default function App() {
                 onClick={() => run({ command: "profile_select", id: p.id })}
               >
                 <span className="profile-symbol" aria-hidden="true">
-                  ▦
+                  <EditorIcon name="profile" />
                 </span>
                 <span>
                   {p.name}
@@ -1310,22 +1529,29 @@ export default function App() {
             ))}
           </nav>
           <div className="sidebar-bottom">
+            <p className="sidebar-label">Tools &amp; assets</p>
             <button onClick={chooseImport}>↓ Import profile</button>
             <button
-              disabled={!profile}
+              disabled={!profile || editBusy || saving}
               onClick={async () => {
+                if (editBusy || saving) return;
+                setEditBusy(true);
                 try {
                   const path = await pick("export_profile");
                   if (path && (await run({ command: "export_profile", path })))
                     setNotice("Profile exported");
                 } catch (e) {
                   onError(e);
+                } finally {
+                  setEditBusy(false);
                 }
               }}
             >
               ↑ Export profile
             </button>
             <button type="button" onClick={() => setPanel("icons")}>Manage icon packs…</button>
+            <button type="button" onClick={() => setPanel("composer")}>Icon designer…</button>
+            <button type="button" onClick={() => setPanel("backups")}>Profile backups…</button>
             <details>
               <summary>Profile options</summary>
               <div className="menu-stack">
@@ -1391,13 +1617,24 @@ export default function App() {
         <main className="editor">
           <div className="editor-heading">
             <div>
-              <p className="eyebrow">YOUR WORKSPACE</p>
-              <h1>{profile?.name ?? "No profile"}</h1>
+              <p className="eyebrow">WORKSPACE EDITOR</p>
+              <h1 title={profile?.name ?? "No profile"}>
+                {profile?.name ?? "No profile"}
+              </h1>
             </div>
-            <span className="muted">
-              {snapshot.slots.filter(isAssignableSlot).length - overflow.length}{" "}
-              assigned controls
-            </span>
+            <div className="workspace-meta">
+              <span className="workspace-device">{deviceName(snapshot)}</span>
+              <span className="muted">
+                {snapshot.slots.filter(isAssignableSlot).length -
+                  overflow.length}{" "}
+                assigned{" "}
+                {snapshot.slots.filter(isAssignableSlot).length -
+                  overflow.length ===
+                1
+                  ? "control"
+                  : "controls"}
+              </span>
+            </div>
           </div>
           <div className="page-toolbar">
             <nav className="page-tabs" aria-label="Pages">
@@ -1435,13 +1672,51 @@ export default function App() {
               </button>
             </nav>
             <div className="history-controls" aria-label="Edit history">
-              <button type="button" title={historyDirty ? "Save or revert pending changes first" : `Undo${snapshot.history?.undo ? ": " + snapshot.history.undo : ""} (Ctrl+Z)`}
-                disabled={!snapshot.history?.undo || saving || editBusy || selectingDevice || historyDirty}
-                onClick={() => void reverseEdit(false)}>Undo</button>
-              <button type="button" title={historyDirty ? "Save or revert pending changes first" : `Redo${snapshot.history?.redo ? ": " + snapshot.history.redo : ""} (Ctrl+Shift+Z)`}
-                disabled={!snapshot.history?.redo || saving || editBusy || selectingDevice || historyDirty}
-                onClick={() => void reverseEdit(true)}>Redo</button>
-              {snapshot.history?.note && <span className="hint" title={snapshot.history.note} aria-label={snapshot.history.note}>ⓘ</span>}
+              <button
+                type="button"
+                title={
+                  historyDirty
+                    ? "Save or revert pending changes first"
+                    : `Undo${snapshot.history?.undo ? ": " + snapshot.history.undo : ""} (Ctrl+Z)`
+                }
+                disabled={
+                  !snapshot.history?.undo ||
+                  saving ||
+                  editBusy ||
+                  selectingDevice ||
+                  historyDirty
+                }
+                onClick={() => void reverseEdit(false)}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                title={
+                  historyDirty
+                    ? "Save or revert pending changes first"
+                    : `Redo${snapshot.history?.redo ? ": " + snapshot.history.redo : ""} (Ctrl+Shift+Z)`
+                }
+                disabled={
+                  !snapshot.history?.redo ||
+                  saving ||
+                  editBusy ||
+                  selectingDevice ||
+                  historyDirty
+                }
+                onClick={() => void reverseEdit(true)}
+              >
+                Redo
+              </button>
+              {snapshot.history?.note && (
+                <span
+                  className="hint"
+                  title={snapshot.history.note}
+                  aria-label={snapshot.history.note}
+                >
+                  ⓘ
+                </span>
+              )}
             </div>
             <details className="page-menu">
               <summary aria-label="Page options">•••</summary>
@@ -1571,6 +1846,8 @@ export default function App() {
           )}
           <div
             className="device-stage model-stage"
+            role="group"
+            aria-label="Device canvas"
             style={canvasStyle(snapshot)}
             data-dials={geometry(snapshot).dials > 0}
             data-infobar={snapshot.device_model === "neo"}
@@ -1628,14 +1905,14 @@ export default function App() {
           </div>
           <section className="inspector" aria-label="Selected control">
             <header className="inspector-heading">
-              <div>
+              <div className="inspector-title" key={slot?.context ?? `${selected.controller}:${selected.index}`}>
                 <span className="eyebrow">
                   {controlName(selected.controller, snapshot).toUpperCase()}
                   {selected.controller === "Neo"
                     ? ""
                     : ` ${selected.index + 1}`}
                 </span>
-                <h2>{slot?.name ?? "Choose an action"}</h2>
+                <h2 title={slot?.name ?? "Choose an action"}>{slot?.name ?? "Choose an action"}</h2>
               </div>
               <div className="row">
                 <ActionEdit
@@ -1686,7 +1963,12 @@ export default function App() {
                 )}
               </div>
             </header>
-            {slot && containsDesktopTyping(slot) && <p className="hint outside-selected">For typing, focus the destination app and press your Stream Deck key.</p>}
+            {slot && containsDesktopTyping(slot) && (
+              <p className="hint outside-selected">
+                For typing, focus the destination app and press your Stream Deck
+                key.
+              </p>
+            )}
             {!selectedAvailable && (
               <p className="warning outside-selected">
                 This saved action lies outside the current device layout. You
@@ -1702,9 +1984,9 @@ export default function App() {
                 </p>
                 {selected.controller === "Keypad" && (
                   <button
-                    disabled={readonly}
+                    disabled={readonly || editBusy || saving}
                     onClick={() =>
-                      run({
+                      runEdit({
                         command: "folder_create",
                         index: selected.index,
                         name: "New folder",
@@ -1718,6 +2000,7 @@ export default function App() {
             ) : (
               draft && (
                 <form
+                  key={`${slot.context}:${resetKey}`}
                   ref={form}
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1727,6 +2010,7 @@ export default function App() {
                   <fieldset
                     disabled={saving || editBusy}
                     className="inspector-fields"
+                    aria-label="Action settings"
                   >
                     <fieldset
                       disabled={readonly}
@@ -1750,70 +2034,23 @@ export default function App() {
                         <>
                           {slot.controller === "Encoder" &&
                             hasEncoderDisplay(snapshot) && (
-                              <div className="encoder-appearance-controls">
-                                <button
-                                  type="button"
-                                  disabled={readonly || saving || editBusy}
-                                  onClick={() => {
-                                    if (
-                                      savedOnly(
-                                        slot.context,
-                                        "customizing its background",
-                                      )
+                              <EncoderAppearanceControls slot={slot} disabled={readonly || saving || editBusy} run={run}
+                                onCustomize={() => {
+                                  if (
+                                    savedOnly(
+                                      slot.context,
+                                      "customizing its background",
                                     )
-                                      setCropEdit({
-                                        context: slot.context,
-                                        device: currentDevice,
-                                        expected:
-                                          slot.raw.Encoder?.background ?? null,
-                                        frame: 0,
-                                      });
-                                  }}
-                                >
-                                  Customize background…
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={
-                                    readonly ||
-                                    saving ||
-                                    editBusy ||
-                                    !slot.raw.Encoder?.background
-                                  }
-                                  onClick={() =>
-                                    void run({
-                                      command: "encoder_appearance",
+                                  )
+                                    setCropEdit({
                                       context: slot.context,
-                                      field: "background",
+                                      device: currentDevice,
                                       expected:
                                         slot.raw.Encoder?.background ?? null,
-                                      value: null,
-                                    })
-                                  }
-                                >
-                                  Remove background
-                                </button>
-                                <label>
-                                  <input
-                                    type="checkbox"
-                                    disabled={readonly || saving || editBusy}
-                                    checked={
-                                      slot.raw.Encoder?.IconVisible !== false
-                                    }
-                                    onChange={(e) =>
-                                      void run({
-                                        command: "encoder_appearance",
-                                        context: slot.context,
-                                        field: "IconVisible",
-                                        expected:
-                                          slot.raw.Encoder?.IconVisible ?? null,
-                                        value: e.target.checked,
-                                      })
-                                    }
-                                  />{" "}
-                                  Show feedback icon
-                                </label>
-                              </div>
+                                      frame: 0,
+                                    });
+                                }}
+                              />
                             )}
                           <AppearanceEditor
                             key={`appearance:${snapshot.device}:${snapshot.device_model}:${slot.context}`}
@@ -1829,8 +2066,7 @@ export default function App() {
                               setDrafts((previous) => ({
                                 ...previous,
                                 [slot.context]: editAppearance(
-                                  previous[slot.context] ??
-                                    reconcileDraft(undefined, slot),
+                                  previous[slot.context] ?? draftFor(slot),
                                   slot,
                                   state,
                                   patch,
@@ -1842,7 +2078,7 @@ export default function App() {
                               setDrafts((previous) => ({
                                 ...previous,
                                 [slot.context]: {
-                                  ...previous[slot.context],
+                                  ...(previous[slot.context] ?? draftFor(slot)),
                                   appearanceState: state,
                                 },
                               }))
@@ -1851,9 +2087,9 @@ export default function App() {
                               setDrafts((previous) => ({
                                 ...previous,
                                 [slot.context]: {
-                                  ...previous[slot.context],
+                                  ...(previous[slot.context] ?? draftFor(slot)),
                                   appearanceExpectedState: slot.state,
-                                  revision: previous[slot.context].revision + 1,
+                                  revision: (previous[slot.context]?.revision ?? 0) + 1,
                                 },
                               }))
                             }
@@ -1875,17 +2111,11 @@ export default function App() {
                         </p>
                       ) : (
                         slot.available === false && (
-                          <p className="warning">
-                            This action's plugin is unavailable. Your assignment
-                            and settings are preserved. Reinstall the plugin in
-                            Plugins, or restart it if it is already installed.{" "}
-                            <button
-                              type="button"
-                              onClick={() => setPanel("plugins")}
-                            >
-                              Open Plugins
-                            </button>
-                          </p>
+                          <MissingPlugin
+                            key={`${slot.context}:${slot.uuid}:${slot.raw.Plugin?.UUID ?? ""}`}
+                            slot={slot}
+                            openPlugins={() => setPanel("plugins")}
+                          />
                         )
                       )}
                       {draft.dirty && draft.source !== sourceOf(slot) && (
@@ -1952,8 +2182,7 @@ export default function App() {
                             onChange={(update) =>
                               setDrafts((previous) => {
                                 const latest =
-                                  previous[slot.context] ??
-                                  reconcileDraft(undefined, slot);
+                                  previous[slot.context] ?? draftFor(slot);
                                 return {
                                   ...previous,
                                   [slot.context]: editDraft(latest, {
@@ -1967,6 +2196,38 @@ export default function App() {
                     </fieldset>
                     {isContainer(slot.uuid) ? (
                       <Sequence
+                        onCustomizeBackground={(child) => {
+                          if (
+                            !readonly &&
+                            !saving &&
+                            !editBusy &&
+                            savedOnly(
+                              slot.context,
+                              "customizing child background",
+                            )
+                          )
+                            setCropEdit({
+                              context: child.context,
+                              device: currentDevice,
+                              expected: child.raw.Encoder?.background ?? null,
+                              frame: 0,
+                            });
+                        }}
+                        onAppearance={(child) => {
+                          if (
+                            !readonly &&
+                            !saving &&
+                            !editBusy &&
+                            savedOnly(slot.context, "editing child appearance")
+                          )
+                            setChildAppearance({
+                              id: newId(),
+                              context: child.context,
+                              root: slot.context,
+                              device: currentDevice,
+                              draft: reconcileDraft(undefined, child),
+                            });
+                        }}
                         typingStatus={snapshot.typing_status}
                         readOnly={readonly}
                         clipboard={snapshot.clipboard}
@@ -2010,9 +2271,21 @@ export default function App() {
                       </fieldset>
                     )}
                   </fieldset>
-                  {slot.uuid === "com.deckforge.system.command" && <CommandOutput key={slot.context} slot={slot} device={currentDevice} />}
-                  {slot.uuid === "com.elgato.streamdeck.system.text" && draft.settings?.isTypingMode === true && <TypingAccess status={snapshot.typing_status} onError={onError} />}
-                  <footer className="inspector-footer">
+                  {slot.uuid === "com.deckforge.system.command" && (
+                    <CommandOutput
+                      key={slot.context}
+                      slot={slot}
+                      device={currentDevice}
+                    />
+                  )}
+                  {slot.uuid === "com.elgato.streamdeck.system.text" &&
+                    draft.settings?.isTypingMode === true && (
+                      <TypingAccess
+                        status={snapshot.typing_status}
+                        onError={onError}
+                      />
+                    )}
+                  <footer className="inspector-footer" data-dirty={draft.dirty}>
                     <div className="row">
                       <button
                         type="submit"
@@ -2030,13 +2303,12 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        disabled={!draft.dirty || saving}
-                        onClick={() =>
-                          setDrafts((prev) => ({
-                            ...prev,
-                            [slot.context]: reconcileDraft(undefined, slot),
-                          }))
-                        }
+                        disabled={saving || (!draft.dirty && !hasTextDrafts(slot.context))}
+                        onClick={() => {
+                          clearTextDrafts(slot.context);
+                          setDrafts((prev) => ({ ...prev, [slot.context]: draftFor(slot) }));
+                          setResetKey((key) => key + 1);
+                        }}
                       >
                         Revert
                       </button>
@@ -2126,21 +2398,23 @@ export default function App() {
               )}
           </section>
         </main>
-        <aside className="action-sidebar">
+        <aside className="action-sidebar" aria-label="Action library">
           <div className="section-heading">
-            <h2>Action library</h2>
+            <h2><EditorIcon name="assets" />Action library</h2>
             <span className="count">{visible.length}</span>
           </div>
           <label className="search">
+            <EditorIcon name="search" />
             <span className="sr-only">Search actions</span>
             <input
               ref={searchRef}
               type="search"
               placeholder="Search actions…"
+              aria-keyshortcuts="Control+f"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => changeSearch(e.target.value)}
             />
-            <kbd>Ctrl F</kbd>
+            <kbd aria-hidden="true">Ctrl F</kbd>
           </label>
           <div className="segmented controller-filter">
             {(["All", ...availableControllers] as const).map((value) => (
@@ -2159,10 +2433,46 @@ export default function App() {
               </button>
             ))}
           </div>
+          {categories.length > 0 && (
+            <div className="category-tools">
+              <span>
+                {categoryQuery
+                  ? `${visible.length} result${visible.length === 1 ? "" : "s"}`
+                  : `${categories.length} categor${categories.length === 1 ? "y" : "ies"}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = allCategoriesClosed
+                    ? closedCategories.filter(
+                        (value) => !categories.includes(value),
+                      )
+                    : [...new Set([...closedCategories, ...categories])];
+                  if (categoryQuery)
+                    setSearchCollapse({
+                      query: categoryQuery,
+                      categories: next,
+                    });
+                  else setCollapsedCategories(next);
+                }}
+              >
+                {allCategoriesClosed ? "Expand all" : "Collapse all"}
+              </button>
+            </div>
+          )}
           <div className="action-list">
             {categories.map((category) => (
-              <details key={category} open>
-                <summary>
+              <details
+                key={category}
+                open={!closedCategories.includes(category)}
+              >
+                <summary
+                  aria-label={`${category} actions`}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    toggleCategory(category);
+                  }}
+                >
                   {category}
                   <span>
                     {visible.filter((a) => a.category === category).length}
@@ -2230,7 +2540,7 @@ export default function App() {
                 <p>Try another search or install a plugin.</p>
                 <button
                   onClick={() => {
-                    setSearch("");
+                    changeSearch("");
                     setFilter("All");
                   }}
                 >
@@ -2248,7 +2558,10 @@ export default function App() {
         </aside>
       </div>
       <footer className="statusbar">
-        <span role="status">{notice || snapshot.system_status || "Ready"}</span>
+        <span role="status">
+          <span className="status-indicator" aria-hidden="true" />
+          {notice || snapshot.system_status || "Ready"}
+        </span>
         <div className="row">
           {Array.isArray(snapshot.multi_runs) &&
             snapshot.multi_runs.length > 0 && (
@@ -2264,52 +2577,124 @@ export default function App() {
           <button onClick={() => setPanel("logs")}>Activity log</button>
         </div>
       </footer>
-      {panel === "icons" && <IconLibrary onClose={() => setPanel(null)} />}
-      {panel && panel !== "icons" && (
-        <Modal
-          wide={panel === "plugins" || panel === "logs" || panel === "mixer"}
-          className={panel === "mixer" ? "mixer-dialog" : undefined}
-          title={
-            panel === "mixer"
-              ? "Audio mixer"
-              : panel === "plugins"
-                ? "Plugins"
-                : panel === "preferences"
-                  ? "Preferences"
-                  : "Activity log"
-          }
-          onClose={() => setPanel(null)}
-        >
-          {panel === "mixer" ? (
-            <AudioMixer snapshot={snapshot.mixer} run={run} error={error} />
-          ) : panel === "plugins" ? (
-            <Plugins
-              snapshot={snapshot}
-              run={run}
-              onError={onError}
-              error={error}
-            />
-          ) : panel === "preferences" ? (
-            <Preferences
-              key={`${snapshot.device}:${snapshot.device_model}`}
-              snapshot={snapshot}
-              run={run}
-              onError={onError}
-              error={error}
-            />
-          ) : (
-            <pre className="logs">
-              {snapshot.logs.join("\n") || "No activity yet."}
-            </pre>
-          )}
-        </Modal>
+      {(panel === "backups" || backupReview) && (
+        <ProfileBackups
+          review={backupReview}
+          onClose={() => {
+            setDismissedBackupReview(backupReview?.review_id);
+            setPanel(null);
+            if (backupReview) void refreshSnapshot().catch(onError);
+          }}
+          onRestored={async () => {
+            setDismissedBackupReview(backupReview?.review_id);
+            importTextDrafts(Object.fromEntries(
+              Object.entries(exportTextDrafts()).filter(([key]) => key.startsWith("global-font-settings:")),
+            ));
+            importFormDrafts(Object.fromEntries(
+              Object.entries(exportFormDrafts()).filter(([key]) => !key.startsWith("icon-composer:") || key === "icon-composer:global"),
+            ));
+            setResetKey((key) => key + 1);
+            setDrafts({});
+            setSelections({});
+            setLibraryEdit(null);
+            setCopyProfile(null);
+            setCropEdit(null);
+            setSmartEdit(null);
+            setActionFileChoice(null);
+            setChildAppearance(null);
+            setTextRevision((v) => v + 1);
+            await refreshSnapshot();
+          }}
+        />
       )}
-      {snapshot.pending_action_file && <ActionFileChooser pending={snapshot.pending_action_file}
-        choice={actionFileChoice?.id === snapshot.pending_action_file.id ? actionFileChoice : { id: snapshot.pending_action_file.id, root: 0, query: "" }}
-        deviceName={snapshot.devices?.find((d) => d.id === snapshot.pending_action_file?.device)?.name || snapshot.pending_action_file.device}
-        actions={snapshot.actions} busy={editBusy || saving} error={error}
-        onChange={(choice) => { setActionFileChoice(choice); setError(""); }}
-        onChoose={() => void finishActionFile()} onClose={() => void finishActionFile(true)} />}
+      {!backupReview && panel === "composer" && (
+        <IconComposer
+          draftKey="icon-composer:global"
+          onClose={() => setPanel(null)}
+        />
+      )}
+      {snapshot.pending_icon_pack_review ? (
+        <IconLibrary
+          key={snapshot.pending_icon_pack_review.id}
+          pending={snapshot.pending_icon_pack_review}
+          onClose={() => setPanel(null)}
+        />
+      ) : (
+        panel === "icons" && <IconLibrary onClose={() => setPanel(null)} />
+      )}
+      {!backupReview &&
+        panel &&
+        panel !== "icons" &&
+        panel !== "composer" &&
+        panel !== "backups" && (
+          <Modal
+            wide={panel === "plugins" || panel === "logs" || panel === "mixer"}
+            className={
+              panel === "mixer"
+                ? "mixer-dialog"
+                : panel === "plugins"
+                  ? "plugins-dialog"
+                  : undefined
+            }
+            title={
+              panel === "mixer"
+                ? "Audio mixer"
+                : panel === "plugins"
+                  ? "Plugins"
+                  : panel === "preferences"
+                    ? "Preferences"
+                    : "Activity log"
+            }
+            onClose={() => setPanel(null)}
+          >
+            {panel === "mixer" ? (
+              <AudioMixer snapshot={snapshot.mixer} run={run} error={error} />
+            ) : panel === "plugins" ? (
+              <Plugins
+                snapshot={snapshot}
+                run={run}
+                onError={onError}
+                error={error}
+              />
+            ) : panel === "preferences" ? (
+              <Preferences
+                key={`${snapshot.device}:${snapshot.device_model}`}
+                snapshot={snapshot}
+                run={run}
+                onError={onError}
+                error={error}
+              />
+            ) : (
+              <pre className="logs">
+                {snapshot.logs.join("\n") || "No activity yet."}
+              </pre>
+            )}
+          </Modal>
+        )}
+      {snapshot.pending_action_file && (
+        <ActionFileChooser
+          pending={snapshot.pending_action_file}
+          choice={
+            actionFileChoice?.id === snapshot.pending_action_file.id
+              ? actionFileChoice
+              : { id: snapshot.pending_action_file.id, root: 0, query: "" }
+          }
+          deviceName={
+            snapshot.devices?.find(
+              (d) => d.id === snapshot.pending_action_file?.device,
+            )?.name || snapshot.pending_action_file.device
+          }
+          actions={snapshot.actions}
+          busy={editBusy || saving}
+          error={error}
+          onChange={(choice) => {
+            setActionFileChoice(choice);
+            setError("");
+          }}
+          onChoose={() => void finishActionFile()}
+          onClose={() => void finishActionFile(true)}
+        />
+      )}
       {smartEdit && (
         <SmartProfiles
           draft={smartEdit}
@@ -2342,13 +2727,50 @@ export default function App() {
           }}
         />
       )}
+      {childAppearance &&
+        (() => {
+          const root =
+            snapshot.device === childAppearance.device
+              ? snapshot.slots.find((s) => s.context === childAppearance.root)
+              : undefined;
+          const child = root
+            ? findChild(root, childAppearance.context)
+            : undefined;
+          return (
+            <ChildAppearance
+              key={`${childAppearance.device}:${childAppearance.context}`}
+              edit={childAppearance}
+              slot={child}
+              readOnly={readonly}
+              userTitleEnabled={
+                snapshot.actions.find((a) => a.uuid === child?.uuid)
+                  ?.user_title_enabled !== false
+              }
+              onDraft={(update) =>
+                setChildAppearance((previous) =>
+                  previous?.id === childAppearance.id
+                    ? { ...previous, draft: update(previous.draft) }
+                    : previous,
+                )
+              }
+              onClose={() => setChildAppearance(null)}
+              onSaved={async (complete) => {
+                await refreshSnapshot();
+                if (complete) {
+                  setChildAppearance(null);
+                  setNotice("Child appearance saved");
+                }
+              }}
+            />
+          );
+        })()}
       {cropEdit && (
         <ImageCropper
           edit={cropEdit}
-          onChange={setCropEdit}
+          onChange={(update) => setCropEdit((previous) => previous && update(previous))}
           onClose={() => setCropEdit(null)}
           onSaved={() =>
-            void request<Snapshot>("snapshot").then(accept).catch(onError)
+            void refreshSnapshot().catch(onError)
           }
         />
       )}
@@ -2365,13 +2787,14 @@ export default function App() {
       {libraryEdit && (
         <Modal
           title={`${libraryEdit.operation[0].toUpperCase() + libraryEdit.operation.slice(1)} ${libraryEdit.kind}`}
+          closeDisabled={editBusy}
           onClose={() => setLibraryEdit(null)}
         >
           <form
             onSubmit={async (e) => {
               e.preventDefault();
               if (
-                await run(
+                await runEdit(
                   {
                     command: `${libraryEdit.kind}_${libraryEdit.operation}`,
                     id: libraryEdit.id,
@@ -2400,13 +2823,14 @@ export default function App() {
             <div className="row">
               <button
                 type="submit"
+                disabled={editBusy || saving}
                 className={
                   libraryEdit.operation === "delete" ? "danger" : "primary"
                 }
               >
                 {libraryEdit.operation === "delete" ? "Delete" : "Save"}
               </button>
-              <button type="button" onClick={() => setLibraryEdit(null)}>
+              <button type="button" disabled={editBusy} onClick={() => setLibraryEdit(null)}>
                 Cancel
               </button>
             </div>

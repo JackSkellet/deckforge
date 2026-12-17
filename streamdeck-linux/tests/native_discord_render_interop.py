@@ -116,10 +116,14 @@ def main():
             changed=host.wait(lambda s:pixels(s,horizontal).getpixel((75,81))[1]>180,'live volume meter update')
             report['horizontal_png_sha256']=hashlib.sha256(base64.b64decode(next(s for s in changed['slots'] if s['context']==horizontal)['preview'])).hexdigest()
             server.wait(lambda:any(c['cmd']=='SUBSCRIBE' and c.get('evt')=='MESSAGE_CREATE' and c.get('args',{}).get('channel_id')=='fixture-text' for c in server.commands),'server message subscription')
+            def stats_ready(s):
+                image=pixels(s,stats);return image.getpixel((round(12*image.width/144),round(120*image.height/144)))==(37,44,59)
+            ready=host.wait(stats_ready,'server statistics badge composition')
+            stats_before=next(v for v in ready['slots'] if v['context']==stats)['preview']
             server.send({'cmd':'DISPATCH','evt':'NOTIFICATION_CREATE','data':{'channel_id':'fixture-text','message':{'id':'message-one','author':{'id':'member'}}}})
             server.send({'cmd':'DISPATCH','evt':'MESSAGE_CREATE','data':{'channel_id':'fixture-text','message':{'id':'message-one','author':{'id':'member'}}}})
             def titles(s):return {v['context']:v['title'] for v in s['slots']}
-            host.wait(lambda s:titles(s).get(notice)=='1' and '1 messages' in titles(s).get(stats,'') and '1 active' in titles(s).get(stats,''),'notification/server count feedback')
+            host.wait(lambda s:titles(s).get(notice)=='1' and next(v for v in s['slots'] if v['context']==stats)['preview']!=stats_before,'notification/server image count feedback')
             host.post({'command':'input','event':'keyDown','index':2});host.post({'command':'input','event':'keyUp','index':2})
             server.wait(lambda:any(c['cmd']=='SELECT_TEXT_CHANNEL' and c.get('args',{}).get('channel_id')=='fixture-text' for c in server.commands),'notification open routing')
             host.post({'command':'settings','context':horizontal,'settings':{'device':'output','mode':'adjust','icon':'static'}})
@@ -127,6 +131,29 @@ def main():
             require(not any(c['cmd']=='AUTHORIZE' for c in server.commands),'Saved authorization opened a new consent prompt')
             require(not server.errors,str(server.errors))
             report['notifications_and_counts']=True
+            avatar=assign(5,'channel.voice',{'server':'fixture-guild','channel':'fixture-voice','icon':'dynamic'})
+            def avatar_slot(s):return next(v for v in s['slots'] if v['context']==avatar)
+            host.wait(lambda s:avatar_slot(s)['state']==1,'selected voice state')
+            before=avatar_slot(host.state())['preview']
+            # Nonnumeric fixture identities intentionally have no CDN address.
+            # HTTP image loading and decoded-photo rendering have separate tests.
+            server.send({'cmd':'DISPATCH','evt':'VOICE_STATE_CREATE','data':{'user':{'id':'fixture-member','username':'Ada'},'voice_state':{'self_mute':False,'self_deaf':False},'mute':False}})
+            member=host.wait(lambda s:avatar_slot(s)['preview']!=before,'native participant artwork')
+            before=avatar_slot(member)['preview']
+            server.send({'cmd':'DISPATCH','evt':'SPEAKING_START','data':{'user_id':'fixture-member'}})
+            speaking=host.wait(lambda s:avatar_slot(s)['preview']!=before,'native speaking ring')
+            before=avatar_slot(speaking)['preview']
+            server.send({'cmd':'DISPATCH','evt':'VOICE_STATE_UPDATE','data':{'user':{'id':'fixture-member'},'voice_state':{'self_mute':True}}})
+            muted=host.wait(lambda s:avatar_slot(s)['preview']!=before,'native mute badge')
+            host.post({'command':'settings','context':avatar,'settings':{'server':'fixture-guild','channel':'fixture-voice','icon':'static'}})
+            static=host.wait(lambda s:avatar_slot(s)['preview']!=avatar_slot(muted)['preview'],'native static reset')
+            host.post({'command':'settings','context':avatar,'settings':{'server':'fixture-guild','channel':'[leave]','icon':'dynamic'}})
+            host.wait(lambda s:avatar_slot(s)['preview']!=avatar_slot(static)['preview'],'native imported leave artwork')
+            before=len(server.commands)
+            host.post({'command':'input','event':'keyDown','index':5});host.post({'command':'input','event':'keyUp','index':5})
+            server.wait(lambda:any(c['cmd']=='SELECT_VOICE_CHANNEL' and c.get('args',{}).get('channel_id','missing') is None for c in server.commands[before:]),'imported leave disconnects with null')
+            report['native_voice_activity_and_speaking_mute_reset']=True
+            report['imported_leave_disconnect']=True
             assign(4,'pushto.mute',{})
             before=len(server.commands)
             host.post({'command':'input','event':'keyDown','index':4})
@@ -142,6 +169,6 @@ def main():
                 if value is None:os.environ.pop(key,None)
                 else:os.environ[key]=value
     if args.report:args.report.parent.mkdir(parents=True,exist_ok=True);args.report.write_text(json.dumps(report,indent=2)+'\n')
-    print('PASS: real host/native-plugin rendered horizontal/vertical/live volume and static reset; notification routing and guild counts; stored authorization resumed without consent prompt. Mock Discord only.')
+    print('PASS: real host/native-plugin rendered horizontal/vertical/live volume and static reset; notification routing and guild counts; voice activity/speaking/mute/static reset and imported leave; stored authorization resumed without consent prompt. Mock Discord only.')
 
 if __name__=='__main__':main()

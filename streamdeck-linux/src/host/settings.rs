@@ -50,6 +50,37 @@ pub(super) fn patch(current: &Value, base: &Value, edited: &Value) -> Result<Val
     Ok(Value::Object(result))
 }
 
+impl super::Host {
+    pub(super) fn persist_global_settings(&mut self, plugin: usize, settings: Value) -> Result<()> {
+        let owner = self.plugins[plugin].id.clone();
+        let previous = self.globals.insert(owner.clone(), settings);
+        if let Err(error) = self.persist() {
+            if let Some(previous) = previous {
+                self.globals.insert(owner, previous);
+            } else {
+                self.globals.remove(&owner);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn persist_action_settings(
+        &mut self,
+        mut slot: super::Slot,
+        settings: Value,
+    ) -> Result<super::Slot> {
+        let previous = std::mem::replace(&mut slot.settings, settings);
+        self.store_slot(slot.clone());
+        if let Err(error) = self.persist() {
+            slot.settings = previous;
+            self.store_slot(slot);
+            self.sync_all_devices();
+            return Err(error);
+        }
+        Ok(slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

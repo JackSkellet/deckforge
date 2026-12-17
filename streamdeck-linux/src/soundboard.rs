@@ -11,9 +11,10 @@ use rodio::{Decoder, Source, source::UniformSourceIterator};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    fs::File,
+    fs::OpenOptions,
     io::BufReader,
     num::NonZero,
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 
@@ -138,7 +139,7 @@ struct StopFade {
     frames_total: usize,
     start_gain: f64,
 }
-struct Voice {
+pub(crate) struct Voice {
     context: String,
     config: Config,
     source: UniformSourceIterator<Box<dyn Source + Send>>,
@@ -151,16 +152,15 @@ struct Voice {
     finished: bool,
 }
 impl Voice {
-    fn open(context: &str, config: Config) -> Result<Self> {
-        ensure!(
-            std::fs::metadata(&config.path)
-                .with_context(|| format!("Inspect audio file {}", config.path.display()))?
-                .is_file(),
-            "Soundboard path must be a regular file"
-        );
-        let file = File::open(&config.path)
+    pub(crate) fn open(context: &str, config: Config) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&config.path)
             .with_context(|| format!("Open audio file {}", config.path.display()))?;
-        let length = file.metadata()?.len();
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "Soundboard path must be a regular file");
+        let length = metadata.len();
         let builder = Decoder::builder()
             .with_data(BufReader::new(file))
             .with_byte_len(length)
@@ -328,7 +328,14 @@ impl Mixer {
     pub fn new() -> Self {
         Self::default()
     }
+    #[cfg(test)]
     pub fn trigger(&mut self, context: &str, config: Config) -> Result<()> {
+        if self.begin_trigger(context, &config)? {
+            self.start_voice(Voice::open(context, config)?);
+        }
+        Ok(())
+    }
+    pub(crate) fn begin_trigger(&mut self, context: &str, config: &Config) -> Result<bool> {
         ensure!(
             !context.is_empty() && context.len() <= 4096,
             "Invalid soundboard action context"
@@ -341,7 +348,7 @@ impl Mixer {
             .count();
         if current > 0 && matches!(config.mode, Mode::PlayStop | Mode::LoopStop) {
             self.stop_context(context);
-            return Ok(());
+            return Ok(false);
         }
         let retained = if config.mode == Mode::Restart {
             self.voices.len() - current
@@ -356,14 +363,15 @@ impl Mixer {
             config.mode == Mode::Restart || current < MAX_CONTEXT_VOICES,
             "Soundboard overlap limit reached ({MAX_CONTEXT_VOICES} for this action)"
         );
-        let replacement = Voice::open(context, config)?;
-        // Opening/priming a replacement must succeed before an existing voice is
-        // removed. A bad path/format cannot silence a currently working action.
+        Ok(true)
+    }
+    pub(crate) fn start_voice(&mut self, replacement: Voice) {
+        // A bad path/format cannot silence a currently working action.
         if replacement.config.mode == Mode::Restart {
-            self.voices.retain(|voice| voice.context != context);
+            self.voices
+                .retain(|voice| voice.context != replacement.context);
         }
         self.voices.push(replacement);
-        Ok(())
     }
     /// Explicit Stop Audio / hard shutdown: no fade, all files released immediately.
     pub fn stop_all(&mut self) {
@@ -429,10 +437,21 @@ impl Mixer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn fifo_is_rejected_before_audio_decoder_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("audio.wav");
+        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let error = Voice::open("fifo", config(&path, 0, 0)).err().unwrap();
+        assert!(error.to_string().contains("regular file"));
+    }
+
     use serde_json::json;
-    use std::{io::Write, path::Path};
+    use std::{fs::File, io::Write, path::Path};
 
     fn wav(path: &Path, rate: u32, channels: u16, samples: &[f32]) {
         let mut file = File::create(path).unwrap();
@@ -463,7 +482,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn constant_file(frames: usize) -> (tempfile::TempDir, PathBuf) {
+    pub(crate) fn constant_file(frames: usize) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.wav");
         wav(&path, SAMPLE_RATE, 1, &vec![0.5; frames]);

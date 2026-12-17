@@ -1,6 +1,6 @@
 //! Nonblocking PulseAudio transport, also supported by PipeWire's Pulse server.
 //! The mixer and device connection live off the host/editor thread.
-use crate::soundboard::{Config, Mixer};
+use crate::soundboard::{Config, Mixer, Voice};
 use anyhow::{Context as _, Result, bail, ensure};
 use libpulse_binding as pulse;
 use pulse::{
@@ -71,7 +71,8 @@ pub struct Worker {
 impl Worker {
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Job>(32);
-        let (reporter, reports) = mpsc::channel();
+        let (reporter, reports) = mpsc::sync_channel(256);
+        let (prepare, prepared, decoder) = spawn_voice_preparer();
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let generation = Arc::new(AtomicU64::new(0));
@@ -81,6 +82,7 @@ impl Worker {
             let mut connection: Option<Connection> = None;
             let mut current = 0;
             let mut previous = HashMap::new();
+            let mut preparing = false;
             while !done.load(Ordering::Acquire) {
                 let next = epoch.load(Ordering::Acquire);
                 if next != current {
@@ -89,10 +91,42 @@ impl Worker {
                     if let Some(connection) = &mut connection {
                         connection.clear();
                     }
-                    let _ = reporter.send(Report::Status("Soundboard stopped".into()));
+                    let _ = reporter.try_send(Report::Status("Soundboard stopped".into()));
+                }
+                if preparing {
+                    match prepared.try_recv() {
+                        Ok((generation, result)) => {
+                            preparing = false;
+                            if generation == epoch.load(Ordering::Acquire) && connection.is_some() {
+                                match result {
+                                    Ok(voice) => {
+                                        mixer.start_voice(voice);
+                                        let _ = reporter.try_send(Report::Status(
+                                            "Soundboard playback updated".into(),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        let _ = reporter.try_send(Report::Status(format!(
+                                            "Soundboard failed: {error:#}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            preparing = false;
+                            let _ = reporter
+                                .try_send(Report::Status("Soundboard decoder stopped".into()));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
                 }
                 // Bound work per cycle so a burst of presses cannot starve playback.
                 for _ in 0..8 {
+                    // Keep Play/StopContext ordered while a clip is being prepared.
+                    if preparing {
+                        break;
+                    }
                     let Ok(job) = receiver.try_recv() else {
                         break;
                     };
@@ -116,7 +150,7 @@ impl Worker {
                             Command::StopContext(context) => mixer.stop_context(&context),
                             Command::Refresh => {
                                 let outputs = connection.outputs(&done, &mut mixer, &reporter)?;
-                                let _ = reporter.send(Report::Outputs(outputs));
+                                let _ = reporter.try_send(Report::Outputs(outputs));
                             }
                             Command::Play(context, config) => {
                                 connection.prepare(&config.output, &done, &mut mixer, &reporter)?;
@@ -126,16 +160,23 @@ impl Worker {
                                 {
                                     return Ok(());
                                 }
-                                mixer.trigger(&context, config)?;
-                                let _ = reporter
-                                    .send(Report::Status("Soundboard playback updated".into()));
+                                if mixer.begin_trigger(&context, &config)? {
+                                    prepare.try_send((current, context, config)).map_err(|_| {
+                                        anyhow::anyhow!("Soundboard decoder unavailable")
+                                    })?;
+                                    preparing = true;
+                                } else {
+                                    let _ = reporter.try_send(Report::Status(
+                                        "Soundboard playback updated".into(),
+                                    ));
+                                }
                             }
                         }
                         Ok(())
                     })();
                     if let Err(error) = result {
-                        let _ =
-                            reporter.send(Report::Status(format!("Soundboard failed: {error:#}")));
+                        let _ = reporter
+                            .try_send(Report::Status(format!("Soundboard failed: {error:#}")));
                     }
                 }
                 if let Some(active) = &mut connection
@@ -143,14 +184,13 @@ impl Worker {
                 {
                     mixer.stop_all();
                     connection = None;
-                    let _ = reporter.send(Report::Status(format!(
+                    let _ = reporter.try_send(Report::Status(format!(
                         "Audio connection lost: {error:#}. Press again to reconnect."
                     )));
                 }
                 let active = mixer.active();
-                if active != previous {
-                    previous = active.clone();
-                    let _ = reporter.send(Report::Active(active));
+                if active != previous && reporter.try_send(Report::Active(active.clone())).is_ok() {
+                    previous = active;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
@@ -158,6 +198,9 @@ impl Worker {
             if let Some(connection) = &mut connection {
                 connection.clear();
             }
+            drop(prepare);
+            drop(prepared);
+            let _ = decoder.join();
         });
         Self {
             sender,
@@ -202,6 +245,29 @@ impl Drop for Worker {
             let _ = thread.join();
         }
     }
+}
+
+type VoiceRequest = (u64, String, Config);
+type PreparedVoice = (u64, Result<Voice>);
+
+fn spawn_voice_preparer() -> (
+    mpsc::SyncSender<VoiceRequest>,
+    mpsc::Receiver<PreparedVoice>,
+    thread::JoinHandle<()>,
+) {
+    let (prepare, requests) = mpsc::sync_channel::<VoiceRequest>(1);
+    let (completed, prepared) = mpsc::sync_channel(1);
+    let decoder = thread::spawn(move || {
+        while let Ok((generation, context, config)) = requests.recv() {
+            if completed
+                .send((generation, Voice::open(&context, config)))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (prepare, prepared, decoder)
 }
 
 struct Output {
@@ -263,7 +329,7 @@ impl Connection {
         &mut self,
         stop: &AtomicBool,
         mixer: &mut Mixer,
-        reports: &mpsc::Sender<Report>,
+        reports: &mpsc::SyncSender<Report>,
     ) -> Result<Vec<(String, String)>> {
         let values = Rc::new(RefCell::new(Vec::new()));
         let items = values.clone();
@@ -303,7 +369,7 @@ impl Connection {
         output: &str,
         stop: &AtomicBool,
         mixer: &mut Mixer,
-        reports: &mpsc::Sender<Report>,
+        reports: &mpsc::SyncSender<Report>,
     ) -> Result<()> {
         ensure!(!output.contains('\0'), "Invalid output name");
         if let Some(existing) = self.streams.get_mut(output) {
@@ -376,7 +442,7 @@ impl Connection {
         );
         Ok(())
     }
-    fn pump(&mut self, mixer: &mut Mixer, reports: &mpsc::Sender<Report>) -> Result<()> {
+    fn pump(&mut self, mixer: &mut Mixer, reports: &mpsc::SyncSender<Report>) -> Result<()> {
         self.iterate()?;
         let mut remove = Vec::new();
         let playing = mixer.outputs();
@@ -385,7 +451,7 @@ impl Connection {
             {
                 mixer.remove_output(name);
                 remove.push(name.clone());
-                let _ = reports.send(Report::Status(format!(
+                let _ = reports.try_send(Report::Status(format!(
                     "Selected output {name} changed; soundboard stopped instead of rerouting"
                 )));
                 continue;
@@ -393,7 +459,7 @@ impl Connection {
             if output.stream.get_state() != StreamState::Ready {
                 mixer.remove_output(name);
                 remove.push(name.clone());
-                let _ = reports.send(Report::Status(format!(
+                let _ = reports.try_send(Report::Status(format!(
                     "Soundboard output {name} disconnected"
                 )));
                 continue;
@@ -419,7 +485,7 @@ impl Connection {
                 if output.touched.elapsed() > Duration::from_secs(5) {
                     mixer.remove_output(name);
                     remove.push(name.clone());
-                    let _ = reports.send(Report::Status(format!(
+                    let _ = reports.try_send(Report::Status(format!(
                         "Audio output {name} stopped consuming samples"
                     )));
                 }
@@ -431,7 +497,7 @@ impl Connection {
             if let Err(error) = output.stream.write_copy(&bytes, 0, SeekMode::Relative) {
                 mixer.remove_output(name);
                 remove.push(name.clone());
-                let _ = reports.send(Report::Status(format!("Audio write failed: {error}")));
+                let _ = reports.try_send(Report::Status(format!("Audio write failed: {error}")));
             } else {
                 output.touched = Instant::now();
             }
@@ -457,5 +523,38 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.clear();
         self.context.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_preparer_prerolls_a_clip_and_returns_its_generation() {
+        let (_directory, path) = crate::soundboard::tests::constant_file(500_000);
+        let config = Config::parse(&json!({
+            "path": path,
+            "fadeType": 2,
+            "fadeLen": 5,
+            "volume": 100,
+        }))
+        .unwrap();
+        let mut mixer = Mixer::new();
+        mixer.trigger("existing", config.clone()).unwrap();
+        let (requests, prepared, decoder) = spawn_voice_preparer();
+        assert!(mixer.begin_trigger("new", &config).unwrap());
+        requests.try_send((7, "new".into(), config)).unwrap();
+        let mut samples = [0.; 4];
+        mixer.mix("", &mut samples);
+        assert!(samples.iter().all(|sample| *sample > 0.));
+        assert_eq!(mixer.active(), HashMap::from([("existing".to_owned(), 1)]));
+
+        let (generation, voice) = prepared.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(generation, 7);
+        mixer.start_voice(voice.unwrap());
+        assert_eq!(mixer.active()["new"], 1);
+        drop(requests);
+        decoder.join().unwrap();
     }
 }

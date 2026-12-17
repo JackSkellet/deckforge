@@ -10,6 +10,7 @@ interface Layout {
   zoom: number;
   split: Record<string, boolean>;
 }
+const position = (value: number) => Math.max(16, Math.min(100_000, value));
 const initial = (): Layout => {
   const saved = getFormDraft("audio-mixer-canvas");
   return {
@@ -25,19 +26,22 @@ export function usePatchbayCanvas() {
   const viewport = useRef<HTMLDivElement>(null);
   const move = useRef<{
     id: string;
+    pointer: number;
     start: CanvasPoint;
     point: CanvasPoint;
   } | null>(null);
-  const pan = useRef<{ start: CanvasPoint; scroll: CanvasPoint } | null>(null);
+  const pan = useRef<{ pointer: number; start: CanvasPoint; scroll: CanvasPoint } | null>(null);
   const update = (next: Layout, save = false) => {
     latest.current = next;
     setLayout(next);
     if (save) setFormDraft("audio-mixer-canvas", next);
   };
-  const stop = () => {
-    if (move.current) setFormDraft("audio-mixer-canvas", latest.current);
-    move.current = null;
-    pan.current = null;
+  const stop = (event: PointerEvent) => {
+    if (move.current?.pointer === event.pointerId) {
+      setFormDraft("audio-mixer-canvas", latest.current);
+      move.current = null;
+    }
+    if (pan.current?.pointer === event.pointerId) pan.current = null;
   };
   return {
     layout,
@@ -57,26 +61,25 @@ export function usePatchbayCanvas() {
       ),
     arrange: () => update({ ...latest.current, positions: {} }, true),
     nodeDown: (event: PointerEvent, id: string, point: CanvasPoint) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || move.current || pan.current) return;
       event.stopPropagation();
       event.preventDefault();
       event.currentTarget.setPointerCapture?.(event.pointerId);
       move.current = {
         id,
+        pointer: event.pointerId,
         point,
         start: { x: event.clientX, y: event.clientY },
       };
     },
     nodeMove: (event: PointerEvent) => {
       const drag = move.current;
-      if (!drag) return;
+      if (!drag || drag.pointer !== event.pointerId) return;
       const point = {
-        x: Math.max(
-          16,
+        x: position(
           drag.point.x + (event.clientX - drag.start.x) / latest.current.zoom,
         ),
-        y: Math.max(
-          16,
+        y: position(
           drag.point.y + (event.clientY - drag.start.y) / latest.current.zoom,
         ),
       };
@@ -102,8 +105,8 @@ export function usePatchbayCanvas() {
           positions: {
             ...latest.current.positions,
             [id]: {
-              x: Math.max(16, point.x + offset.x * step),
-              y: Math.max(16, point.y + offset.y * step),
+              x: position(point.x + offset.x * step),
+              y: position(point.y + offset.y * step),
             },
           },
         },
@@ -112,7 +115,7 @@ export function usePatchbayCanvas() {
     },
     panDown: (event: PointerEvent) => {
       if (
-        ![0, 1].includes(event.button) ||
+        move.current || pan.current || ![0, 1].includes(event.button) ||
         (event.target as Element).closest(".patchbay-node,.patchbay-cable-hit")
       )
         return;
@@ -121,6 +124,7 @@ export function usePatchbayCanvas() {
       event.preventDefault();
       event.currentTarget.setPointerCapture?.(event.pointerId);
       pan.current = {
+        pointer: event.pointerId,
         start: { x: event.clientX, y: event.clientY },
         scroll: { x: view.scrollLeft, y: view.scrollTop },
       };
@@ -128,7 +132,7 @@ export function usePatchbayCanvas() {
     panMove: (event: PointerEvent) => {
       const drag = pan.current,
         view = viewport.current;
-      if (!drag || !view) return;
+      if (!drag || drag.pointer !== event.pointerId || !view) return;
       view.scrollLeft = drag.scroll.x - event.clientX + drag.start.x;
       view.scrollTop = drag.scroll.y - event.clientY + drag.start.y;
     },

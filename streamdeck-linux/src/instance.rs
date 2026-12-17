@@ -201,9 +201,10 @@ pub fn spawn_with_files(
     }
     // Publish only after permissions are set. A simultaneous launcher must never
     // observe bind's initial umask-dependent mode at the well-known endpoint.
-    let temporary = endpoint
-        .path
-        .with_file_name(format!(".instance-{}.sock", uuid::Uuid::new_v4()));
+    let temporary = endpoint.path.with_file_name(format!(
+        ".{}.sock",
+        &uuid::Uuid::new_v4().simple().to_string()[..24]
+    ));
     let listener = StdListener::bind(&temporary).context("Bind temporary instance socket")?;
     let mut owned = OwnedSocket::inspect(&temporary)?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
@@ -266,28 +267,33 @@ impl Endpoint {
     fn new(canonical: &Path, create: bool) -> Result<Self> {
         ensure!(canonical.is_dir(), "Instance state must be a directory");
         let identity = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-        let basename = format!("{identity}.sock");
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let root = runtime
+        let basename = format!("{}.sock", &identity[..32]);
+        let fits = |root: &Path| root.join(&basename).as_os_str().as_bytes().len() < 108;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
             .filter(|root| {
-                root.is_absolute()
-                    && private_directory(root, false).is_ok_and(|exists| exists)
-                    && root
-                        .join("deckforge")
-                        .join(&basename)
-                        .as_os_str()
-                        .as_bytes()
-                        .len()
-                        < 108
+                root.is_absolute() && private_directory(root, false).is_ok_and(|exists| exists)
             })
             .map(|root| root.join("deckforge"))
-            .unwrap_or_else(|| PathBuf::from(format!("/tmp/deckforge-{}", uid())));
-        private_directory(&root, create)?;
-        let path = root.join(basename);
+            .filter(|root| fits(root));
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .map(|root| root.join("deckforge-instances"))
+            .filter(|root| fits(root));
+        let root = runtime
+            .or(cache)
+            .unwrap_or_else(|| canonical.join(".deckforge-instances"));
         ensure!(
-            path.as_os_str().as_bytes().len() < 108,
+            fits(&root),
             "Instance socket path exceeds Unix socket limit"
         );
+        if create {
+            fs::create_dir_all(root.parent().context("Instance directory has no parent")?)?;
+        }
+        private_directory(&root, create)?;
+        let path = root.join(basename);
         Ok(Self { path, identity })
     }
 }

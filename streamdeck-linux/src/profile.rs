@@ -80,6 +80,10 @@ pub struct ProfileBundle {
     pub warnings: Vec<String>,
     #[serde(skip)]
     files: Arc<BTreeMap<String, Vec<u8>>>,
+    #[serde(skip)]
+    selected_files: Option<Arc<HashSet<String>>>,
+    #[serde(skip)]
+    standalone_files: BTreeMap<String, Vec<u8>>,
 }
 
 impl ProfileBundle {
@@ -103,7 +107,10 @@ impl ProfileBundle {
     pub fn resource(&self, id: &str) -> Result<(String, Vec<u8>)> {
         safe_path(id)?;
         ensure!(!id.contains('/'), "Resource ID must be one path component");
-        let registry = json_file(&self.files, "Resources/manifest.json")?;
+        let registry = match self.standalone_files.get("Resources/manifest.json") {
+            Some(bytes) => serde_json::from_slice(bytes)?,
+            None => json_file(&self.files, "Resources/manifest.json")?,
+        };
         let relative = registry["resources"]
             .get(id)
             .and_then(|entry| entry.get("file"))
@@ -135,7 +142,26 @@ impl ProfileBundle {
     pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.files
             .iter()
+            .filter(|(path, _)| {
+                self.selected_files
+                    .as_ref()
+                    .is_none_or(|names| names.contains(*path))
+            })
+            .filter(|(path, _)| !self.standalone_files.contains_key(*path))
+            .chain(self.standalone_files.iter())
             .map(|(path, data)| (path.as_str(), data.as_slice()))
+    }
+
+    pub(crate) fn select_backup_files(
+        &mut self,
+        names: HashSet<String>,
+        registry: Option<Vec<u8>>,
+    ) {
+        self.selected_files = Some(Arc::new(names));
+        if let Some(registry) = registry {
+            self.standalone_files
+                .insert("Resources/manifest.json".into(), registry);
+        }
     }
 }
 
@@ -179,7 +205,7 @@ fn select_page(bundle: &ProfileBundle, selected: Option<&str>) -> Result<LoadedP
         .with_context(|| format!("Selected page {page} is missing; refusing to guess another page"))
 }
 
-fn safe_path(path: &str) -> Result<()> {
+pub(crate) fn safe_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty() && !path.starts_with('/') && !path.contains(['\\', ':', '\0']),
         "Unsafe profile path: {path:?}"
@@ -224,11 +250,8 @@ fn read_files(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     if path.is_dir() {
         read_directory(path, "", &mut files, &mut total)?;
     } else {
-        let file =
-            fs::File::open(path).with_context(|| format!("Open profile {}", path.display()))?;
-        let mut archive =
-            zip::ZipArchive::new(file).context("Not a readable Stream Deck archive")?;
-        crate::package::validate_central_directory(path, archive.central_directory_start())?;
+        let file = crate::package::open_archive(path, MAX_TOTAL as u64)?;
+        let mut archive = crate::package::read_zip(file)?;
         ensure!(
             archive.len() <= MAX_FILES,
             "Profile contains too many entries"
@@ -279,14 +302,22 @@ fn read_directory(
             read_directory(&entry.path(), &format!("{name}/"), files, total)?;
         } else {
             ensure!(kind.is_file(), "Profile contains a special file: {name}");
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(entry.path())?;
+            let metadata = file.metadata()?;
             ensure!(
-                entry.metadata()?.len() <= MAX_FILE,
+                metadata.is_file(),
+                "Profile contains a special file: {name}"
+            );
+            ensure!(
+                metadata.len() <= MAX_FILE,
                 "Profile file exceeds 32 MiB: {name}"
             );
             let mut bytes = Vec::new();
-            fs::File::open(entry.path())?
-                .take(MAX_FILE + 1)
-                .read_to_end(&mut bytes)?;
+            file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
             insert_file(files, total, name, bytes)?;
         }
     }
@@ -320,7 +351,6 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
         "Expected one profile root manifest, found {}",
         roots.len()
     );
-    let raw = json_file(&files, &roots[0])?;
     if roots[0].starts_with("Profiles/") {
         let package = json_file(&files, "package.json")?;
         ensure!(
@@ -328,7 +358,18 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
             "Unsupported wrapped profile package version"
         );
     }
-    let root = roots[0].trim_end_matches("manifest.json").to_owned();
+    parse_selected_bundle(Arc::new(files), &roots[0], None)
+}
+
+/// Parse one already validated backup root while sharing its immutable storage.
+/// Backup storage has no profile-package wrapper requirement.
+pub(crate) fn parse_selected_bundle(
+    files: Arc<BTreeMap<String, Vec<u8>>>,
+    manifest: &str,
+    selected_files: Option<Arc<HashSet<String>>>,
+) -> Result<ProfileBundle> {
+    let raw = json_file(&files, manifest)?;
+    let root = manifest.trim_end_matches("manifest.json").to_owned();
     let uuid = root
         .trim_end_matches('/')
         .rsplit('/')
@@ -340,7 +381,6 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
         .as_str()
         .unwrap_or("Imported profile")
         .to_owned();
-    let files = Arc::new(files);
     let page_order: Vec<String> = raw
         .pointer("/Pages/Pages")
         .and_then(Value::as_array)
@@ -374,7 +414,12 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
             else {
                 continue;
             };
-            let id = canonical_page_id(directory);
+            // Version 1 backup migration retains the original page directories
+            // and assets. Their UUID filenames carry the old .sdProfile suffix.
+            let legacy_id = directory
+                .strip_suffix(".sdProfile")
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+            let id = canonical_page_id(legacy_id.unwrap_or(directory));
             ensure!(seen.insert(id.clone()), "Ambiguous profile page ID {id}");
             let page_root = manifest.trim_end_matches("manifest.json");
             let page_raw = json_file(&files, manifest)?;
@@ -441,6 +486,13 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
             page.pages = compatibility_pages.clone();
         }
     }
+    let mut standalone_files = BTreeMap::new();
+    if selected_files.is_some() && root.starts_with("Profiles/") {
+        standalone_files.insert(
+            "package.json".into(),
+            serde_json::to_vec(&json!({"FormatVersion":1,"DeviceModel":raw["Device"]["Model"]}))?,
+        );
+    }
     Ok(ProfileBundle {
         name,
         uuid,
@@ -451,6 +503,8 @@ fn parse_bundle(files: BTreeMap<String, Vec<u8>>) -> Result<ProfileBundle> {
         pages,
         warnings,
         files,
+        standalone_files,
+        selected_files,
     })
 }
 

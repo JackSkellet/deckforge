@@ -9,19 +9,13 @@ use tokio::{
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub enum Event {
-    Connected,
+    Connected(mpsc::Sender<Command>),
     Frame(Value),
     Offline(String),
 }
 pub enum Command {
     Frame(Value),
     Flush(oneshot::Sender<()>),
-}
-struct AbortReader(tokio::task::JoinHandle<()>);
-impl Drop for AbortReader {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 pub fn paths() -> Vec<PathBuf> {
     let base = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
@@ -49,20 +43,20 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     bytes: &[u8],
 ) -> Result<()> {
     ensure!(bytes.len() <= MAX_FRAME, "Discord IPC frame exceeds 1 MiB");
-    writer.write_all(&opcode.to_le_bytes()).await?;
-    writer
-        .write_all(&(bytes.len() as u32).to_le_bytes())
-        .await?;
-    writer.write_all(bytes).await?;
-    writer.flush().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        writer.write_all(&opcode.to_le_bytes()).await?;
+        writer
+            .write_all(&(bytes.len() as u32).to_le_bytes())
+            .await?;
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .context("Discord IPC write timed out")??;
     Ok(())
 }
-async fn session(
-    stream: UnixStream,
-    client_id: &str,
-    commands: &mut mpsc::Receiver<Command>,
-    events: &mpsc::Sender<Event>,
-) -> Result<()> {
+
+async fn session(stream: UnixStream, client_id: &str, events: &mpsc::Sender<Event>) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     write_frame(
         &mut writer,
@@ -70,53 +64,63 @@ async fn session(
         &serde_json::to_vec(&json!({"v":1,"client_id":client_id}))?,
     )
     .await?;
+    let (sender, mut commands) = mpsc::channel(64);
     events
-        .send(Event::Connected)
+        .send(Event::Connected(sender))
         .await
         .context("Plugin event loop closed")?;
-    let (frames, mut incoming) = mpsc::channel(8);
-    let _reader = AbortReader(tokio::spawn(async move {
+    let (pings, mut pongs) = mpsc::channel(8);
+    // These futures each own a socket half for the lifetime of the session.
+    // A partial frame read survives outgoing commands and a blocked write
+    // does not stop Discord replies from reaching the runtime.
+    let read = async {
         loop {
-            let frame = read_frame(&mut reader).await;
-            let failed = frame.is_err();
-            if frames.send(frame).await.is_err() || failed {
-                return;
+            let (opcode, bytes) = read_frame(&mut reader).await?;
+            match opcode {
+                1 => {
+                    let value =
+                        serde_json::from_slice(&bytes).context("Invalid Discord IPC JSON")?;
+                    events
+                        .send(Event::Frame(value))
+                        .await
+                        .context("Plugin event loop closed")?;
+                }
+                2 => anyhow::bail!("Discord closed the IPC session"),
+                3 => pings.send(bytes).await.context("Discord writer stopped")?,
+                4 => {}
+                _ => anyhow::bail!("Unsupported Discord IPC opcode"),
             }
         }
-    }));
-    loop {
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else { return Ok(()); };
-                match command {
-                    Command::Frame(value) => write_frame(&mut writer, 1, &serde_json::to_vec(&value)?).await?,
-                    Command::Flush(done) => { writer.flush().await?; let _ = done.send(()); }
+    };
+    let write = async {
+        loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    let Some(command) = command else { return Ok(()); };
+                    match command {
+                        Command::Frame(value) => write_frame(&mut writer, 1, &serde_json::to_vec(&value)?).await?,
+                        // Frames are flushed as part of write_frame.
+                        Command::Flush(done) => { let _ = done.send(()); }
+                    }
                 }
-            }
-            frame = incoming.recv() => {
-                let (opcode, bytes) = frame.context("Discord reader stopped")??;
-                match opcode {
-                    1 => { events.send(Event::Frame(serde_json::from_slice(&bytes).context("Invalid Discord IPC JSON")?)).await.context("Plugin event loop closed")?; }
-                    2 => anyhow::bail!("Discord closed the IPC session"),
-                    3 => write_frame(&mut writer, 4, &bytes).await?,
-                    4 => {},
-                    _ => anyhow::bail!("Unsupported Discord IPC opcode"),
+                pong = pongs.recv() => {
+                    let bytes = pong.context("Discord reader stopped")?;
+                    write_frame(&mut writer, 4, &bytes).await?;
                 }
             }
         }
+    };
+    tokio::select! {
+        result = read => result,
+        result = write => result,
     }
 }
 // Tasks start only after an explicit Connect or a previously enabled session. Aborting this task drops
 // its socket, pending frame and retry sleep; reconnect cannot outlive Disconnect.
-pub async fn supervise(
-    paths: Vec<PathBuf>,
-    client_id: String,
-    mut commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Event>,
-) {
+pub async fn supervise(paths: Vec<PathBuf>, client_id: String, events: mpsc::Sender<Event>) {
     let mut delay = 1;
     loop {
-        if commands.is_closed() {
+        if events.is_closed() {
             return;
         }
         let mut connected = None;
@@ -138,14 +142,13 @@ pub async fn supervise(
         }
         let message = if let Some(stream) = connected {
             delay = 1;
-            match session(stream, &client_id, &mut commands, &events).await {
+            match session(stream, &client_id, &events).await {
                 Ok(()) => return,
                 Err(error) => error.to_string(),
             }
         } else {
             "Discord desktop IPC is unavailable; waiting for the app".into()
         };
-        while commands.try_recv().is_ok() {}
         if events.send(Event::Offline(message)).await.is_err() {
             return;
         }
@@ -157,6 +160,19 @@ pub async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stalled_frame_write_times_out() {
+        let (mut writer, _peer) = tokio::io::duplex(8);
+        let error = tokio::time::timeout(
+            Duration::from_secs(8),
+            write_frame(&mut writer, 1, b"blocked"),
+        )
+        .await
+        .expect("frame write must have its own deadline")
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Discord IPC write timed out");
+    }
+
     #[tokio::test]
     async fn fragmented_frames_and_limit() {
         let (mut a, mut b) = tokio::io::duplex(64);
@@ -185,19 +201,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("discord-ipc-0");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let (tx, rx) = mpsc::channel(8);
         let (events, mut received) = mpsc::channel(8);
-        let task = tokio::spawn(supervise(
-            vec![path],
-            "123456789012345678".into(),
-            rx,
-            events,
-        ));
+        let task = tokio::spawn(supervise(vec![path], "123456789012345678".into(), events));
         let (mut peer, _) = listener.accept().await.unwrap();
         let (op, data) = read_frame(&mut peer).await.unwrap();
         assert_eq!(op, 0);
         assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["v"], 1);
-        assert!(matches!(received.recv().await, Some(Event::Connected)));
+        let Some(Event::Connected(tx)) = received.recv().await else {
+            panic!("missing connection");
+        };
         write_frame(&mut peer, 3, b"fixture-ping").await.unwrap();
         assert_eq!(
             read_frame(&mut peer).await.unwrap(),
@@ -235,6 +247,7 @@ mod tests {
         );
         drop(peer);
         assert!(matches!(received.recv().await, Some(Event::Offline(_))));
+        assert!(tx.is_closed());
         let (mut second, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await
             .unwrap()

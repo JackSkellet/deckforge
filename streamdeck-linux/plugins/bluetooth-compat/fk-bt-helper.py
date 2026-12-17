@@ -37,7 +37,7 @@ class BlueZ:
         global active_busctl
         try:
             active_busctl = subprocess.Popen(
-                ["busctl", "--system", "--json=short", f"--timeout={timeout}s", *args],
+                ["busctl", "--system", "--json=short", f"--timeout={max(timeout, 0.001):.3f}s", *args],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             stdout, stderr = active_busctl.communicate(timeout=timeout + 1)
@@ -145,15 +145,24 @@ class Helper:
         try:
             if cmd not in ("connect", "disconnect", "disconnectAll", "radio"):
                 raise BlueZError("Unknown command")
-            # Refresh before every write, so a removed device ID cannot target stale state.
-            adapters, devices, radio = inventory(self.bluez.objects())
             deadline = time.monotonic() + 25
+            requested_deadline = message.get("deadline")
+            if requested_deadline is not None:
+                if type(requested_deadline) not in (int, float) or not 0 <= requested_deadline <= 2**53 - 1:
+                    raise BlueZError("Invalid Bluetooth command deadline")
+                remaining_request = requested_deadline / 1000 - time.time()
+                deadline = min(deadline, time.monotonic() + remaining_request)
 
             def remaining():
                 seconds = deadline - time.monotonic()
-                if seconds <= 0:
+                if seconds < 0.001:
                     raise BlueZError("Bluetooth operation timed out")
                 return min(seconds, 20)
+
+            # Refresh before every write, so a removed device ID cannot target stale state.
+            remaining()
+            adapters, devices, radio = inventory(self.bluez.objects())
+            remaining()
 
             if cmd in ("connect", "disconnect"):
                 device = next((item for item in devices if item["id"] == message.get("id")), None)

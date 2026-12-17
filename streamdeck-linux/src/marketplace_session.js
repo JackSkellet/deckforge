@@ -31,11 +31,11 @@
     const result = await get("/api/proxy/purchase-link/" + variant);
     if (result.status === 401) { send({ kind: "signed_out" }); return; }
     if (result.status === 403 || result.status === 404) {
-      send({ kind: "error", name, error: "This account cannot download this plugin. Get it in Marketplace with the same account, then retry." }); return;
+      send({ kind: "error", name, error: "This account cannot download this product. Get it in Marketplace with the same account, then retry." }); return;
     }
     if (result.status !== 200 || typeof result.data?.direct_link !== "string") {
       send({ kind: "error", name, error: "Marketplace did not provide a download link. Try again later." }); return;
     }
     send({ kind: "download", name, url: result.data.direct_link });
-  })().catch(() => send({ kind: "error", error: "Could not reach Marketplace. Check your connection and retry." }));
+  })().catch(() => send({ kind: "error", error: "Could not reach Marketplace. Check your connection and retry." })).finally(() => { window.__deckforgeMarketplaceBusy = false; });
 })();

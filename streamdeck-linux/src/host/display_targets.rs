@@ -12,11 +12,11 @@ pub(super) struct Display<'a> {
     pub model: Model,
     pub renderer: &'a Renderer,
     pub actions: &'a [Action],
+    pub font_preferences: &'a crate::global_fonts::Preferences,
     pub plugins: &'a [Plugin],
     pub badges: &'a HashMap<String, feedback::Badge>,
     pub now: Duration,
     pub wheels: &'a wheel::Runtime,
-    pub wheel_pressed: &'a HashSet<String>,
     pub progress: &'a BTreeMap<String, u8>,
 }
 impl Display<'_> {
@@ -155,7 +155,7 @@ impl Display<'_> {
                     let high_resolution = if path.extension().is_some_and(|ext| {
                         matches!(
                             ext.to_str(),
-                            Some("png" | "jpg" | "jpeg" | "svg" | "gif" | "webp")
+                            Some("png" | "apng" | "jpg" | "jpeg" | "svg" | "gif" | "webp")
                         )
                     }) {
                         path.with_file_name(format!(
@@ -207,7 +207,13 @@ impl Display<'_> {
                 .find(|a| a.uuid == slot.uuid)
                 .and_then(|a| self.plugins.iter().find(|p| p.id == a.plugin))
                 .map(|p| p.root.as_path());
-            display::dial_image(self.renderer, slot, root, self.actions)?
+            display::dial_image(
+                self.renderer,
+                slot,
+                root,
+                self.actions,
+                self.font_preferences,
+            )?
         } else if slot.controller == "Encoder" {
             let backdrop = self.encoder_backdrop(slot);
             let stacked = slot.uuid == crate::dial_stack::UUID;
@@ -241,6 +247,7 @@ impl Display<'_> {
                     None,
                     self.actions,
                     backdrop.as_ref(),
+                    self.font_preferences,
                 )?
             } else if target.uuid == crate::action_wheel::UUID {
                 wheel::picture(self, target, backdrop.as_ref())?
@@ -253,6 +260,7 @@ impl Display<'_> {
                     root,
                     self.actions,
                     backdrop.as_ref(),
+                    self.font_preferences,
                 )?
             };
             warnings.append(&mut target.display_warnings);
@@ -274,7 +282,7 @@ impl Display<'_> {
             let mut picture = self.renderer.key_styled_size(
                 timer::title(slot),
                 self.key_background(slot),
-                &appearance::style(slot, self.actions),
+                &appearance::style(slot, self.actions, self.font_preferences),
                 size,
             );
             if self
@@ -303,11 +311,11 @@ impl Display<'_> {
             feedback::paint_dial(self.badges, &mut picture, slot, self.now);
         }
         if slot.controller == "Keypad" && self.model.capabilities().key_images {
-            picture = picture.resize_exact(
-                self.model.key_width(),
-                self.model.key_height(),
-                image::imageops::FilterType::Lanczos3,
-            );
+            let (width, height) = (self.model.key_width(), self.model.key_height());
+            if picture.width() != width || picture.height() != height {
+                picture =
+                    picture.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+            }
         }
 
         if let Some((context, percent)) = self.folder_progress

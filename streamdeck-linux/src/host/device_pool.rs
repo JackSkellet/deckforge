@@ -392,9 +392,15 @@ impl Host {
     }
     pub(super) fn select_device(&mut self, device: &str) -> Result<()> {
         let scope = self.device_scope(device).context("Unknown device")?;
+        let previous = self.scope.clone();
         self.enter_scope(&scope)?;
-        self.selected_scope = scope;
-        self.persist()
+        let selected = std::mem::replace(&mut self.selected_scope, scope);
+        if let Err(error) = self.persist() {
+            self.selected_scope = selected;
+            self.enter_scope(&previous)?;
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) fn add_device_runtime(
         &mut self,
@@ -429,12 +435,21 @@ impl Host {
         let mut state = DeviceRuntime::new(record);
         state.connected = connected;
         state.slots = library.visible()?;
+        let scope = state.scope.clone();
+        let previous_len = self.library.profiles.len();
         self.library.profiles.extend(library.profiles);
-        self.other_devices.insert(state.scope.clone(), state);
-        self.with_device(device,|host|{
-            if connected {host.device_broadcast(json!({"event":"deviceDidConnect","device":host.device,"deviceInfo":host.device_info()}));host.install_bundled_profiles(true)?;}
-            host.hydrate_library_children();host.slots=host.library.visible()?;host.render()?;
-            host.persist()
+        self.other_devices.insert(scope.clone(), state);
+        if let Err(error) = self.persist() {
+            self.other_devices.remove(&scope);
+            self.library.profiles.truncate(previous_len);
+            return Err(error);
+        }
+        self.with_scope(&scope, |host| {
+            if connected {
+                host.device_broadcast(json!({"event":"deviceDidConnect","device":host.device,"deviceInfo":host.device_info()}));
+                host.install_bundled_profiles(true)?;
+            }
+            host.refresh_page_impl(false)
         })
     }
     pub(super) fn copy_profile_to_device(&mut self, request: &Value) -> Result<()> {
@@ -685,6 +700,23 @@ mod tests {
     fn fixture(root: &Path) -> Host {
         super::super::tests::fixture(root)
     }
+    #[test]
+    fn failed_device_registration_and_selection_restore_the_saved_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        let original = host.scope.clone();
+        host.add_simulated_device("B", Model::Mini).unwrap();
+        let count = host.library.profiles.len();
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(host.add_simulated_device("C", Model::Plus).is_err());
+        assert!(host.device_scope("C").is_none());
+        assert_eq!(host.library.profiles.len(), count);
+        assert!(host.select_device("B").is_err());
+        assert_eq!(host.scope, original);
+        assert_eq!(host.selected_scope, original);
+    }
+
     #[test]
     fn names_are_scoped_persisted_and_announced_without_action_lifecycle() {
         let root = tempfile::tempdir().unwrap();

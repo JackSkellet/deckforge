@@ -4,6 +4,7 @@ use super::*;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 
+pub(super) const MAX_ACTION_STATES: u64 = 1024;
 pub(super) const OPEN_FOLDER: &str = "com.elgato.streamdeck.profile.openchild";
 pub(super) const BACK_FOLDER: &str = "com.elgato.streamdeck.profile.backtoparent";
 pub(super) fn navigation_actions() -> Vec<Action> {
@@ -63,6 +64,8 @@ pub(super) struct Profile {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Library {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_source: Option<PathBuf>,
     pub profiles: Vec<Profile>,
     pub active_profile: String,
     pub active_page: String,
@@ -122,6 +125,13 @@ fn valid_name(value: &Value) -> Result<String> {
         bail!("Name cannot be empty");
     }
     Ok(name.into())
+}
+
+fn opens_page(slot: &Slot, page: &str) -> bool {
+    slot.uuid == OPEN_FOLDER
+        && slot.settings["ProfileUUID"]
+            .as_str()
+            .is_some_and(|id| profile::canonical_page_id(id) == page)
 }
 
 fn page_label(profile: &Profile, page: &Page) -> String {
@@ -506,6 +516,67 @@ impl Library {
     }
 }
 
+impl Library {
+    fn navigate_profile(
+        &mut self,
+        id: &str,
+        page: Option<&str>,
+        device: &str,
+        model: Model,
+    ) -> Result<()> {
+        let target = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .context("Profile not found")?;
+        anyhow::ensure!(
+            target.device == device,
+            "This profile belongs to another device; copy it to this device first"
+        );
+        anyhow::ensure!(
+            target.model.profile_compatible(model),
+            "Profile is for {}; selected device is {}",
+            target.model.name(),
+            model.name()
+        );
+        let selected = page
+            .map(str::to_owned)
+            .or_else(|| self.cursors.get(id).cloned())
+            .unwrap_or_else(|| target.page_order[0].clone());
+        if !target.pages.iter().any(|p| p.id == selected) {
+            bail!("Page not found in destination profile");
+        }
+        if self.active_profile != id {
+            self.previous = Some((self.active_profile.clone(), self.active_page.clone()));
+        }
+        let folders = if page.is_none() {
+            self.folder_paths.get(id).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.active_profile = id.into();
+        self.active_page = selected;
+        self.folders = folders;
+        Ok(())
+    }
+    fn navigate_page(&mut self, id: &str, folder: bool) -> Result<()> {
+        let id = profile::canonical_page_id(id);
+        if !self.current()?.pages.iter().any(|p| p.id == id) {
+            bail!("Page not found");
+        }
+        if folder {
+            if self.folders.len() >= 64 {
+                bail!("Folder nesting limit reached");
+            }
+            self.folders.push(self.active_page.clone());
+        } else {
+            self.folders.clear();
+        }
+        self.active_page = id;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct PageNavigation {
     pub previous: bool,
@@ -520,10 +591,34 @@ impl Host {
         next: Library,
         smart: Option<smart_profiles::Config>,
     ) -> Result<()> {
+        let refresh = next.active_profile != self.library.active_profile
+            || next.active_page != self.library.active_page
+            || next.folders != self.library.folders;
+        self.commit_library_change(next, smart, refresh)
+    }
+    pub(super) fn commit_library_change(
+        &mut self,
+        next: Library,
+        smart: Option<smart_profiles::Config>,
+        refresh: bool,
+    ) -> Result<()> {
+        self.commit_library_change_with(next, smart, refresh, |_| {})
+    }
+    pub(super) fn commit_library_change_with(
+        &mut self,
+        mut next: Library,
+        smart: Option<smart_profiles::Config>,
+        refresh: bool,
+        committed: impl FnOnce(&mut Self),
+    ) -> Result<()> {
+        // Navigation caches are part of the durable graph, not a later save
+        // performed after releasing keys or announcing new plugin contexts.
+        next.cursors
+            .insert(next.active_profile.clone(), next.active_page.clone());
+        next.folder_paths
+            .insert(next.active_profile.clone(), next.folders.clone());
         next.validate()?;
         let slots = next.visible()?;
-        let refresh = next.active_profile != self.library.active_profile
-            || next.active_page != self.library.active_page;
         let old_library = std::mem::replace(&mut self.library, next);
         let old_slots = std::mem::replace(&mut self.slots, slots);
         let old_smart = smart.map(|config| self.smart_profiles.insert(self.scope.clone(), config));
@@ -544,12 +639,15 @@ impl Host {
             return Err(error);
         }
         self.slots = old_slots;
+        // The previous visible tree remains available for balanced cancellation.
+        // Effects are forbidden before the graph has reached its commit point.
+        committed(self);
         if !refresh {
             self.canonical_graph_update = mode;
             return Ok(());
         }
         let result = self
-            .refresh_page()
+            .refresh_page_impl(false)
             .context("Profile change was saved, but refresh failed");
         self.canonical_graph_update = mode;
         result
@@ -684,7 +782,11 @@ impl Host {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn refresh_page(&mut self) -> Result<()> {
+        self.refresh_page_impl(true)
+    }
+    pub(super) fn refresh_page_impl(&mut self, save: bool) -> Result<()> {
         self.hydrate_library_children();
         self.hydrate_resources();
         let mut next = self.library.visible()?;
@@ -783,69 +885,19 @@ impl Host {
             self.library.folders.clone(),
         );
         self.render()?;
-        self.persist()
+        if save { self.persist() } else { Ok(()) }
     }
     pub(super) fn select_profile(&mut self, id: &str, page: Option<&str>) -> Result<()> {
-        self.sync_visible();
-        let target = self
-            .library
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .context("Profile not found")?;
-        anyhow::ensure!(
-            target.device == self.device,
-            "This profile belongs to another device; copy it to this device first"
-        );
-        anyhow::ensure!(
-            target.model.profile_compatible(self.model),
-            "Profile is for {}; selected device is {}",
-            target.model.name(),
-            self.model.name()
-        );
-        let selected = page
-            .map(str::to_owned)
-            .or_else(|| self.library.cursors.get(id).cloned())
-            .unwrap_or_else(|| target.page_order[0].clone());
-        if !target.pages.iter().any(|p| p.id == selected) {
-            bail!("Page not found in destination profile");
-        }
-        if self.library.active_profile != id {
-            self.library.previous = Some((
-                self.library.active_profile.clone(),
-                self.library.active_page.clone(),
-            ));
-        }
-        let folders = if page.is_none() {
-            self.library
-                .folder_paths
-                .get(id)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        self.library.active_profile = id.into();
-        self.library.active_page = selected;
-        self.library.folders = folders;
-        self.refresh_page()
+        self.sync_all_devices();
+        let mut next = self.library.clone();
+        next.navigate_profile(id, page, &self.device, self.model)?;
+        self.commit_profile_change(next, None)
     }
     pub(super) fn select_page(&mut self, id: &str, folder: bool) -> Result<()> {
-        self.sync_visible();
-        let id = profile::canonical_page_id(id);
-        if !self.library.current()?.pages.iter().any(|p| p.id == id) {
-            bail!("Page not found");
-        }
-        if folder {
-            if self.library.folders.len() >= 64 {
-                bail!("Folder nesting limit reached");
-            }
-            self.library.folders.push(self.library.active_page.clone());
-        } else {
-            self.library.folders.clear();
-        }
-        self.library.active_page = id;
-        self.refresh_page()
+        self.sync_all_devices();
+        let mut next = self.library.clone();
+        next.navigate_page(id, folder)?;
+        self.commit_profile_change(next, None)
     }
     fn page_destination(&self, direction: i64) -> Result<String> {
         let profile = self.library.current()?;
@@ -893,10 +945,11 @@ impl Host {
         self.select_page(&id, false)
     }
     pub(super) fn folder_back(&mut self) -> Result<()> {
-        self.sync_visible();
-        if let Some(id) = self.library.folders.pop() {
-            self.library.active_page = id;
-            self.refresh_page()?;
+        self.sync_all_devices();
+        let mut next = self.library.clone();
+        if let Some(id) = next.folders.pop() {
+            next.active_page = id;
+            self.commit_profile_change(next, None)?;
         }
         Ok(())
     }
@@ -945,20 +998,6 @@ impl Host {
             .join("sources");
         fs::create_dir_all(&directory)?;
         let source = directory.join(format!("{id}.streamDeckProfile"));
-        let temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        {
-            let mut writer = zip::ZipWriter::new(temporary.as_file());
-            for (name, bytes) in bundle.files() {
-                writer.start_file(
-                    name,
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated),
-                )?;
-                writer.write_all(bytes)?;
-            }
-            writer.finish()?;
-        }
-        temporary.persist_noclobber(&source).map_err(|e| e.error)?;
         let root = bundle
             .manifest_path()
             .trim_end_matches("manifest.json")
@@ -984,6 +1023,10 @@ impl Host {
                     continue;
                 };
                 let state = item.raw["State"].as_u64().unwrap_or(0);
+                anyhow::ensure!(
+                    state < MAX_ACTION_STATES,
+                    "Action state index exceeds limit"
+                );
                 let name = item.raw["Name"].as_str().unwrap_or(&item.uuid).to_owned();
                 let background = item.states[state as usize]["Image"]
                     .as_str()
@@ -1100,6 +1143,21 @@ impl Host {
         } else {
             order[0].clone()
         };
+        let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        {
+            let mut writer = zip::ZipWriter::new(temporary.as_file());
+            for (name, bytes) in bundle.files() {
+                writer.start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )?;
+                writer.write_all(bytes)?;
+            }
+            writer.finish()?;
+        }
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&source).map_err(|e| e.error)?;
         let profile = Profile {
             model,
             id: id.clone(),
@@ -1119,8 +1177,37 @@ impl Host {
         Ok((profile, current))
     }
 
+    fn rename_library_item(&mut self, id: &str, page: bool, name: String) -> Result<()> {
+        fn name_mut<'a>(library: &'a mut Library, id: &str, page: bool) -> Result<&'a mut String> {
+            if page {
+                Ok(&mut library
+                    .current_mut()?
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .context("Page missing")?
+                    .name)
+            } else {
+                Ok(&mut library
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .context("Profile missing")?
+                    .name)
+            }
+        }
+        let previous = std::mem::replace(name_mut(&mut self.library, id, page)?, name);
+        if let Err(error) = self.persist() {
+            *name_mut(&mut self.library, id, page).expect("rename preserves item identity") =
+                previous;
+            self.sync_all_devices();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn library_command(&mut self, r: &Value) -> Result<()> {
-        self.sync_visible();
+        self.sync_all_devices();
         let command = r["command"].as_str().unwrap_or("");
         let id = r["id"].as_str().unwrap_or("");
         if command.starts_with("profile_") && command != "profile_create" {
@@ -1136,21 +1223,9 @@ impl Host {
             );
         }
         match command {
-            "profile_create" => {
-                let p = native_profile(&valid_name(&r["name"])?, &self.device, self.model);
-                let id = p.id.clone();
-                self.library.profiles.push(p);
-                return self.select_profile(&id, None);
-            }
             "profile_select" => return self.select_profile(id, None),
             "profile_rename" => {
-                let name = valid_name(&r["name"])?;
-                self.library
-                    .profiles
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                    .context("Profile missing")?
-                    .name = name;
+                return self.rename_library_item(id, false, valid_name(&r["name"])?);
             }
             "profile_duplicate" => {
                 let original = self
@@ -1163,52 +1238,6 @@ impl Host {
                 let binding = self.smart_config().bindings.get(id).cloned();
                 return self.publish_profile_copy(p, binding);
             }
-            "profile_delete" => {
-                if self
-                    .library
-                    .profiles
-                    .iter()
-                    .filter(|p| p.device == self.device)
-                    .count()
-                    == 1
-                {
-                    bail!("Create another profile before deleting the last one");
-                }
-                if !self.library.profiles.iter().any(|p| p.id == id) {
-                    bail!("Profile missing");
-                }
-                self.library.profiles.retain(|p| p.id != id);
-                self.library.cursors.remove(id);
-                self.library.folder_paths.remove(id);
-                if self
-                    .library
-                    .previous
-                    .as_ref()
-                    .is_some_and(|(profile, _)| profile == id)
-                {
-                    self.library.previous = None;
-                }
-                for bindings in self.library.bundles.values_mut() {
-                    for target in bindings.values_mut() {
-                        if target.as_deref() == Some(id) {
-                            *target = None;
-                        }
-                    }
-                }
-                if self.library.active_profile == id {
-                    let next = self
-                        .library
-                        .profiles
-                        .iter()
-                        .find(|p| p.device == self.device)
-                        .context("No remaining profile for this device")?
-                        .id
-                        .clone();
-                    self.select_profile(&next, None)?;
-                    self.library.previous = None;
-                    return self.persist();
-                }
-            }
             "page_select" => {
                 let folder = !self.library.current()?.page_order.iter().any(|p| p == id);
                 return self.select_page(id, folder);
@@ -1217,30 +1246,84 @@ impl Host {
                 return self.step_page(r["direction"].as_i64().context("Direction missing")?);
             }
             "folder_back" => return self.folder_back(),
+            "page_rename" => {
+                self.editable()?;
+                return self.rename_library_item(id, true, valid_name(&r["name"])?);
+            }
+            _ => {}
+        }
+        let mut staged = self.library.clone();
+        let mut smart = None;
+        match command {
+            "profile_create" => {
+                let p = native_profile(&valid_name(&r["name"])?, &self.device, self.model);
+                let id = p.id.clone();
+                staged.profiles.push(p);
+                staged.navigate_profile(&id, None, &self.device, self.model)?;
+            }
+            "profile_delete" => {
+                let compatible = |p: &&Profile| {
+                    p.device == self.device && p.model.profile_compatible(self.model)
+                };
+                if staged
+                    .profiles
+                    .iter()
+                    .filter(compatible)
+                    .all(|p| p.id == id)
+                {
+                    bail!("Create another profile before deleting the last one");
+                }
+                if !staged.profiles.iter().any(|p| p.id == id) {
+                    bail!("Profile missing");
+                }
+                staged.profiles.retain(|p| p.id != id);
+                if let Some(mut config) = self.smart_profiles.get(&self.scope).cloned() {
+                    config.bindings.remove(id);
+                    if config.fallback.as_deref() == Some(id) {
+                        config.fallback = None;
+                    }
+                    smart = Some(config);
+                }
+                staged.cursors.remove(id);
+                staged.folder_paths.remove(id);
+                if staged
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(profile, _)| profile == id)
+                {
+                    staged.previous = None;
+                }
+                for bindings in staged.bundles.values_mut() {
+                    for target in bindings.values_mut() {
+                        if target.as_deref() == Some(id) {
+                            *target = None;
+                        }
+                    }
+                }
+                if staged.active_profile == id {
+                    let next = staged
+                        .profiles
+                        .iter()
+                        .find(compatible)
+                        .context("No remaining profile for this device")?
+                        .id
+                        .clone();
+                    staged.navigate_profile(&next, None, &self.device, self.model)?;
+                    staged.previous = None;
+                }
+            }
             "page_create" => {
                 self.editable()?;
                 let p = page(&valid_name(&r["name"])?);
                 let id = p.id.clone();
-                let profile = self.library.current_mut()?;
+                let profile = staged.current_mut()?;
                 profile.page_order.push(id.clone());
                 profile.pages.push(p);
-                return self.select_page(&id, false);
-            }
-            "page_rename" => {
-                self.editable()?;
-                let name = valid_name(&r["name"])?;
-                self.library
-                    .current_mut()?
-                    .pages
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                    .context("Page missing")?
-                    .name = name;
+                staged.navigate_page(&id, false)?;
             }
             "page_duplicate" => {
                 self.editable()?;
-                let mut p = self
-                    .library
+                let mut p = staged
                     .current()?
                     .pages
                     .iter()
@@ -1255,14 +1338,14 @@ impl Host {
                     duplicate_slot_identity(slot, &self.actions)?;
                 }
                 let id = p.id.clone();
-                let profile = self.library.current_mut()?;
+                let profile = staged.current_mut()?;
                 profile.page_order.push(id.clone());
                 profile.pages.push(p);
-                return self.select_page(&id, false);
+                staged.navigate_page(&id, false)?;
             }
             "page_delete" => {
                 self.editable()?;
-                let profile = self.library.current_mut()?;
+                let profile = staged.current_mut()?;
                 if id == profile.pin_page {
                     bail!("The pinned page cannot be deleted");
                 }
@@ -1284,24 +1367,23 @@ impl Host {
                             ids.retain(|v| v.as_str() != Some(id));
                         }
                     }
-                    page.slots.retain(|s| {
-                        !(s.uuid == OPEN_FOLDER
-                            && s.settings["ProfileUUID"]
-                                .as_str()
-                                .is_some_and(|v| profile::canonical_page_id(v) == id))
-                    });
+                    page.slots.retain(|slot| !opens_page(slot, id));
+                    for slot in &mut page.slots {
+                        transfer::nested::prune_matching_children(slot, &self.actions, &|slot| {
+                            opens_page(slot, id)
+                        })?;
+                    }
                 }
                 let fallback = profile.page_order[0].clone();
-                self.library.folders.retain(|p| p != id);
-                if self.library.active_page == id {
-                    self.library.active_page = fallback;
-                    self.library.folders.clear();
+                staged.folders.retain(|p| p != id);
+                if staged.active_page == id {
+                    staged.active_page = fallback;
+                    staged.folders.clear();
                 }
-                return self.refresh_page();
             }
             "page_move" => {
                 self.editable()?;
-                let order = &mut self.library.current_mut()?.page_order;
+                let order = &mut staged.current_mut()?.page_order;
                 let index = order
                     .iter()
                     .position(|p| p == id)
@@ -1313,7 +1395,6 @@ impl Host {
                         .signum())
                 .clamp(0, order.len() as i64 - 1) as usize;
                 order.swap(index, next);
-                return self.refresh_page();
             }
             "slot_pin_exclusions" => {
                 self.editable()?;
@@ -1321,7 +1402,7 @@ impl Host {
                 let exclusions: Vec<String> =
                     serde_json::from_value(r["excluded_pages"].clone())
                         .context("Excluded pages must be a list of page IDs")?;
-                let profile = self.library.current_mut()?;
+                let profile = staged.current_mut()?;
                 anyhow::ensure!(
                     exclusions.len() <= profile.pages.len(),
                     "Too many excluded pages"
@@ -1352,7 +1433,6 @@ impl Host {
                     .as_object_mut()
                     .context("Invalid action metadata")?
                     .insert("DeckforgePinExclusions".into(), json!(exclusions));
-                return self.refresh_page();
             }
             "slot_pin" => {
                 self.editable()?;
@@ -1367,18 +1447,18 @@ impl Host {
                 if pinned == slot.pinned {
                     return Ok(());
                 }
-                let page_id =
-                    if pinned {
-                        self.library.current()?.pin_page.clone()
-                    } else if self.library.active_page == self.library.current()?.pin_page {
-                        self.library.folders.last().cloned().unwrap_or_else(|| {
-                            self.library.current().unwrap().page_order[0].clone()
-                        })
-                    } else {
-                        self.library.active_page.clone()
-                    };
-                if self
-                    .library
+                let page_id = if pinned {
+                    staged.current()?.pin_page.clone()
+                } else if staged.active_page == staged.current()?.pin_page {
+                    staged
+                        .folders
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| staged.current().unwrap().page_order[0].clone())
+                } else {
+                    staged.active_page.clone()
+                };
+                if staged
                     .current()?
                     .pages
                     .iter()
@@ -1390,17 +1470,15 @@ impl Host {
                 {
                     bail!("A different pinned action already occupies this position");
                 }
-                self.library.remove(context);
+                staged.remove(context);
                 slot.pinned = false;
-                let page = self
-                    .library
+                let page = staged
                     .current_mut()?
                     .pages
                     .iter_mut()
                     .find(|p| p.id == page_id)
                     .context("Page missing")?;
                 page.slots.push(slot);
-                return self.refresh_page();
             }
             "folder_create" => {
                 self.editable()?;
@@ -1417,19 +1495,33 @@ impl Host {
                     json!({}),
                     self.model,
                 ));
-                self.library.current_mut()?.pages.push(folder);
-                self.library.place(navigation_slot(
+                staged.current_mut()?.pages.push(folder);
+                staged.place(navigation_slot(
                     OPEN_FOLDER,
                     &valid_name(&r["name"])?,
                     index,
                     json!({"ProfileUUID":id}),
                     self.model,
                 ))?;
-                return self.refresh_page();
             }
             _ => bail!("Unknown profile command"),
         }
-        self.persist()
+        self.commit_library_change_with(staged, smart, true, |host| {
+            if command == "profile_delete" {
+                host.evict_profile_assets();
+                host.invalidate_smart_scope(&host.scope.clone());
+            }
+        })
+    }
+
+    pub(super) fn evict_profile_assets(&mut self) {
+        let referenced: HashSet<_> = self
+            .live_asset_sources()
+            .into_iter()
+            .map(Path::to_owned)
+            .collect();
+        self.profile_assets
+            .retain(|path, _| referenced.contains(path));
     }
 
     pub(super) fn install_bundled_profiles(&mut self, activate: bool) -> Result<()> {
@@ -1534,9 +1626,11 @@ impl Host {
                         .context("Page index out of range")
                 })
                 .transpose()?;
-            self.select_profile(&id, page.as_deref())?;
-            self.library.previous = None;
-            return self.persist();
+            self.sync_all_devices();
+            let mut next = self.library.clone();
+            next.navigate_profile(&id, page.as_deref(), &self.device, self.model)?;
+            next.previous = None;
+            return self.commit_profile_change(next, None);
         };
         let entry = plugin.manifest["Profiles"]
             .as_array()
@@ -1546,47 +1640,64 @@ impl Host {
             .cloned()
             .context("Plugin may only switch to its declared profile for this device")?;
         let owner = plugin.id.clone();
-        let existing = self
-            .library
+        let root = plugin.root.clone();
+        self.sync_all_devices();
+        let mut next = self.library.clone();
+        let mut source = None;
+        let existing = next
             .bundles
             .get(&owner)
             .and_then(|m| m.get(name))
             .and_then(Clone::clone)
-            .filter(|id| self.library.profiles.iter().any(|p| p.id == *id));
+            .filter(|id| next.profiles.iter().any(|p| p.id == *id));
         let id = if let Some(id) = existing {
             id
         } else {
-            let path = safe_file(&plugin.root, &format!("{name}.streamDeckProfile"))?;
+            let path = safe_file(&root, &format!("{name}.streamDeckProfile"))?;
             let bundle = profile::load_bundle(&path)?;
             if page_index.is_some_and(|index| index >= bundle.page_order.len().max(1)) {
                 bail!("Page index out of range");
             }
-            let id = self.import_bundle(
+            let (profile, current) = self.prepare_bundle(
                 bundle,
                 Some(&owner),
                 entry["Readonly"].as_bool().unwrap_or(false),
             )?;
-            self.library
-                .bundles
+            source = profile.source.clone();
+            let id = profile.id.clone();
+            next.profiles.push(profile);
+            next.cursors.insert(id.clone(), current);
+            next.bundles
                 .entry(owner)
                 .or_default()
                 .insert(name.into(), Some(id.clone()));
             id
         };
-        let page = page_index
-            .map(|index| {
-                self.library
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .unwrap()
-                    .page_order
-                    .get(index)
-                    .cloned()
-                    .context("Page index out of range")
-            })
-            .transpose()?;
-        self.select_profile(&id, page.as_deref())
+        let result = (|| {
+            let page = page_index
+                .map(|index| {
+                    next.profiles
+                        .iter()
+                        .find(|p| p.id == id)
+                        .context("Profile missing")?
+                        .page_order
+                        .get(index)
+                        .cloned()
+                        .context("Page index out of range")
+                })
+                .transpose()?;
+            next.navigate_profile(&id, page.as_deref(), &self.device, self.model)?;
+            self.commit_profile_change(next, None)
+        })();
+        if result.is_err()
+            && !self.library.profiles.iter().any(|p| p.id == id)
+            && let Some(source) = source
+        {
+            // A source prepared by this request is disposable only before its
+            // profile is committed. Keep it if a later display refresh fails.
+            let _ = fs::remove_file(source);
+        }
+        result
     }
 }
 fn navigation_slot(uuid: &str, name: &str, index: u8, settings: Value, model: Model) -> Slot {
@@ -1666,11 +1777,10 @@ mod resource_duplication_tests {
             .into_iter()
             .find(|s| s.raw["ActionID"] == "replace")
             .unwrap();
-        host.set_resources(
-            replaced,
-            json!({"file":temp.path().join("replacement.txt")}),
-        )
-        .unwrap();
+        let replacement = temp.path().join("replacement.txt");
+        fs::write(&replacement, b"replacement resource").unwrap();
+        host.set_resources(replaced, json!({"file":replacement}))
+            .unwrap();
         let cleared = parent
             .flatten()
             .into_iter()
@@ -1790,3 +1900,6 @@ mod model_tests {
         assert_eq!(position_index(Model::Galleon, "Encoder", 0, 2), None);
     }
 }
+
+#[cfg(test)]
+mod transaction_tests;

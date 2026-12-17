@@ -292,6 +292,7 @@ impl Host {
                     && value["Delay"].as_u64().is_some_and(|n| n <= 60)),
             "Folder exit requires Enabled and a whole delay from 0 to 60 seconds"
         );
+        let original = slot.clone();
         if !slot.raw.is_object() {
             slot.raw = json!({});
         }
@@ -307,8 +308,11 @@ impl Host {
             slot.raw["AutoExit"] = Value::Object(saved);
         }
         self.store_slot(slot);
+        if let Err(error) = self.persist() {
+            self.store_slot(original);
+            return Err(error);
+        }
         self.folder_exit = None;
-        self.persist()?;
         self.render()
     }
 }
@@ -343,6 +347,30 @@ mod tests {
             .unwrap();
         host
     }
+    #[test]
+    fn failed_folder_exit_save_preserves_runtime_and_slot_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = fixture(root.path());
+        let slot = host
+            .slots
+            .iter()
+            .find(|slot| slot.uuid == "test.action")
+            .unwrap()
+            .clone();
+        let before = host.folder_exit.is_some();
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(
+            host.save_folder_exit(
+                &json!({"context":slot.context,"auto_exit":{"Enabled":true,"Delay":4}})
+            )
+            .is_err()
+        );
+        assert_eq!(host.folder_exit.is_some(), before);
+        assert_eq!(host.visible_slot(&slot.context).unwrap().raw, slot.raw);
+        assert_eq!(host.library.slot(&slot.context).unwrap().raw, slot.raw);
+    }
+
     #[test]
     fn release_starts_press_cancels_and_return_goes_to_exact_parent() {
         let root = tempfile::tempdir().unwrap();

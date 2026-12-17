@@ -1,5 +1,5 @@
 //! Owned plugin processes and WebSocket generations. Failures stay local to one
-//! plugin; retries are explicit and never replace saved action/global settings.
+//! plugin; bounded crash recovery never replaces saved action/global settings.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{os::unix::ffi::OsStrExt, time::Instant};
@@ -20,6 +20,9 @@ pub(super) struct Runtime {
     pub entry_field: Option<&'static str>,
     pub runtime_path: Option<PathBuf>,
     pub load_failed: bool,
+    pub retry_attempts: u8,
+    pub retry_at: Option<Instant>,
+    pub connected_at: Option<Instant>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -34,6 +37,9 @@ impl Default for Runtime {
             entry_field: None,
             runtime_path: None,
             load_failed: false,
+            retry_attempts: 0,
+            retry_at: None,
+            connected_at: None,
         }
     }
 }
@@ -49,6 +55,38 @@ impl Runtime {
         self.status = "failed";
         self.error = Some(error);
         self.session = None;
+        self.retry_at = None;
+        self.connected_at = None;
+    }
+    fn schedule_retry(&mut self, now: Instant) {
+        if self.retry_attempts >= 3 {
+            self.error.get_or_insert_default().push_str(
+                " Automatic recovery stopped after 3 attempts. Check the log, then Restart.",
+            );
+            return;
+        }
+        let delay = 1 << self.retry_attempts;
+        self.retry_attempts += 1;
+        self.retry_at = Some(now + Duration::from_secs(delay));
+        self.status = "retrying";
+        self.error.get_or_insert_default().push_str(&format!(
+            " Automatic restart {}/3 scheduled in {delay}s.",
+            self.retry_attempts,
+        ));
+    }
+    fn reset_recovery(&mut self) {
+        self.retry_attempts = 0;
+        self.retry_at = None;
+        self.connected_at = None;
+    }
+    fn observe_healthy(&mut self, now: Instant) {
+        if self.status == "connected"
+            && self
+                .connected_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(60))
+        {
+            self.reset_recovery();
+        }
     }
 }
 impl Plugin {
@@ -58,6 +96,8 @@ impl Plugin {
             "version":self.manifest["Version"],"log_path":self.runtime.log_path,
             "entry_path":self.runtime.entry_path,"entry_field":self.runtime.entry_field,"runtime_path":self.runtime.runtime_path,
             "pid":self.child.as_ref().map(Child::id),
+            "retry_attempts":self.runtime.retry_attempts,
+            "retry_in_seconds":self.runtime.retry_at.map(|at|at.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000)),
             "started_seconds":self.runtime.started.map(|start|start.elapsed().as_secs())})
     }
 }
@@ -252,6 +292,93 @@ impl Host {
         }
         Ok(())
     }
+    pub(super) fn install_validated_plugin(&mut self, source: &Path, managed: bool) -> Result<()> {
+        let (mut plugin, actions) = parse(source, self.reference_app.as_deref())?;
+        anyhow::ensure!(
+            !self.plugins.iter().any(|old| old.id == plugin.id),
+            "Plugin UUID is already installed"
+        );
+        anyhow::ensure!(
+            !actions
+                .iter()
+                .any(|incoming| self.actions.iter().any(|old| old.uuid == incoming.uuid)),
+            "Plugin declares an action UUID already owned by another installed plugin"
+        );
+        let state = self
+            .state_path
+            .parent()
+            .context("Missing state directory")?
+            .to_owned();
+        if managed {
+            let directory = state.join("plugins");
+            crate::package::reject_symlinks(&directory)?;
+            fs::create_dir_all(&directory)?;
+            let target = directory
+                .canonicalize()?
+                .join(plugin.root.file_name().context("Plugin folder missing")?);
+            crate::package::rename_without_replacing(&plugin.root, &target)?;
+            plugin.root = target;
+        }
+        let index = self.plugins.len();
+        let action_count = self.actions.len();
+        self.plugins.push(plugin);
+        self.actions.extend(actions);
+        if let Err(error) = self.persist() {
+            let plugin = self.plugins.pop().unwrap();
+            self.actions.truncate(action_count);
+            if managed {
+                fs::remove_dir_all(&plugin.root).with_context(|| {
+                    format!(
+                        "Installation failed ({error:#}); remove unpublished plugin {}",
+                        plugin.root.display()
+                    )
+                })?;
+            }
+            return Err(error);
+        }
+        self.refresh_localizations();
+        self.refresh_previous_plugins();
+        if self.plugin_enabled(&self.plugins[index]) {
+            let devices = self.registration_devices();
+            if let Err(error) = launch_plugin(
+                &mut self.plugins[index],
+                &devices,
+                self.port,
+                &state,
+                self.language,
+            ) {
+                self.log(format!(
+                    "Installed {}, but could not launch it: {error:#}",
+                    self.plugins[index].id
+                ));
+            }
+        } else {
+            self.plugins[index].runtime.status = "disabled";
+        }
+        // The plugin is committed. Bundled profiles have their own save and
+        // activation transactions, and can be retried on startup.
+        for device in self.device_ids() {
+            if let Err(error) =
+                self.with_device(&device, |host| host.install_bundled_profiles(true))
+            {
+                self.log(format!(
+                    "Plugin installed; bundled profiles for {device}: {error:#}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_plugin_process(&mut self, mut plugin: Plugin) {
+        plugin.sender = None;
+        let child = plugin.child.take();
+        let drain = plugin.runtime.output_drain.take();
+        if let Some(retirement) = retire_child(child, drain, self.process_runtime.as_ref()) {
+            self.retiring_plugins
+                .insert(plugin.root.clone(), retirement);
+        }
+    }
+
     pub(super) fn stop_plugin_runtime(&mut self, index: usize, id: &str) {
         for device in self.device_ids() {
             if let Err(error) = self.with_device(&device, |host| {
@@ -274,15 +401,19 @@ impl Host {
         let plugin = &mut self.plugins[index];
         plugin.runtime.session = None;
         plugin.registration = uuid::Uuid::new_v4().to_string();
-        let drained = plugin.drain_output();
-        stop_child(&mut plugin.child);
+        plugin.sender = None;
+        if let Some(retirement) = retire_child(
+            plugin.child.take(),
+            plugin.runtime.output_drain.take(),
+            self.process_runtime.as_ref(),
+        ) {
+            self.retiring_plugins
+                .insert(plugin.root.clone(), retirement);
+        }
+        self.pending_plugin_launches.remove(&plugin.root);
         plugin.runtime.status = "disabled";
         plugin.runtime.started = None;
-        if !drained {
-            self.log(format!(
-                "Plugin output drain failed or timed out; stopped owned child: {id}"
-            ));
-        }
+        plugin.runtime.reset_recovery();
         self.discard_plugin_links(id);
         self.application_delivered.remove(id);
         self.poll_applications();
@@ -309,6 +440,7 @@ impl Host {
         plugin.sender = None;
         plugin.runtime.session = None;
         plugin.runtime.status = "disconnected";
+        plugin.runtime.connected_at = None;
         plugin.runtime.error =
             Some("Plugin connection closed. Check its log or restart the plugin.".into());
         let id = plugin.id.clone();
@@ -333,83 +465,108 @@ impl Host {
             .parent()
             .context("Missing plugin state directory")?
             .to_owned();
-        for device in self.device_ids() {
-            self.with_device(&device, |host| {
-                host.prepare_plugin_restart(index, id);
-                host.sync_visible();
-                Ok(())
-            })?;
-        }
-        self.plugins[index].runtime.session = None;
-        self.plugins[index].registration = uuid::Uuid::new_v4().to_string();
-        let drained = self.plugins[index].drain_output();
-        stop_child(&mut self.plugins[index].child);
-        if !drained {
-            self.log(format!(
-                "Plugin output drain failed or timed out; stopped owned child: {id}"
-            ));
-        }
-        let result = (|| {
-            let (mut plugin, incoming) = parse(&root, self.reference_app.as_deref())?;
-            if self
-                .plugins
-                .iter()
-                .enumerate()
-                .any(|(other, p)| other != index && p.id == plugin.id)
-            {
-                bail!("Plugin UUID already belongs to another installed plugin");
-            }
-            if incoming.iter().any(|action| {
-                self.actions
+        let replacement = (|| {
+            let (plugin, incoming) = parse(&root, self.reference_app.as_deref())?;
+            anyhow::ensure!(
+                !self
+                    .plugins
                     .iter()
-                    .any(|old| old.plugin != id && old.uuid == action.uuid)
-            }) {
-                bail!("Plugin declares an action UUID already owned by another installed plugin");
-            }
-            self.sync_visible();
-            let previous: Vec<_> = self
-                .actions
-                .iter()
-                .filter(|action| action.plugin == id)
-                .cloned()
-                .collect();
-            self.actions.retain(|action| action.plugin != id);
-            self.actions.extend(incoming.clone());
-            plugin.runtime.load_failed = false;
-            self.plugins[index] = plugin;
-            self.refresh_localizations();
-            self.refresh_updated_plugin_assets(&previous, &incoming);
-            self.refresh_previous_plugins();
-            self.recover_updated_plugin_assets()?;
-            self.record_plugin_asset_identity(index)?;
-            for device in self.device_ids() {
-                self.with_device(&device, |host| {
-                    host.sync_visible();
-                    host.hydrate_library_children();
-                    host.slots = host.library.visible()?;
-                    for index in 0..host.slots.len() {
-                        if host.slots[index].background.is_none() {
-                            let slot = host.slots[index].clone();
-                            host.slots[index].background =
-                                host.resolve_state_image(&slot, slot.state);
-                        }
-                    }
-                    host.render()?;
-                    host.persist()
-                })?;
-            }
-            let devices = self.registration_devices();
-            launch_plugin(
-                &mut self.plugins[index],
-                &devices,
-                self.port,
-                &state,
-                self.language,
-            )
+                    .enumerate()
+                    .any(|(other, p)| other != index && p.id == plugin.id),
+                "Plugin UUID already belongs to another installed plugin"
+            );
+            anyhow::ensure!(
+                !incoming.iter().any(|action| self
+                    .actions
+                    .iter()
+                    .any(|old| old.plugin != id && old.uuid == action.uuid)),
+                "Plugin declares an action UUID already owned by another installed plugin"
+            );
+            Ok((plugin, incoming))
         })();
-        if let Err(error) = &result {
-            self.plugins[index].runtime.fail(format!("{error:#}"));
+        let (plugin, incoming) = match replacement {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                self.stop_plugin_runtime(index, id);
+                self.plugins[index].runtime.fail(format!("{error:#}"));
+                return Err(error);
+            }
+        };
+        self.sync_all_devices();
+        let prior_library = self.library.clone();
+        let prior_slots = self.slots.clone();
+        let prior_devices: HashMap<_, _> = self
+            .other_devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.slots.clone()))
+            .collect();
+        let prior_assets = self.plugin_asset_ids.clone();
+        let prior_actions = self.actions.clone();
+        let previous: Vec<_> = prior_actions
+            .iter()
+            .filter(|action| action.plugin == id)
+            .cloned()
+            .collect();
+        self.actions.retain(|action| action.plugin != id);
+        self.actions.extend(incoming.clone());
+        let prior_plugin = std::mem::replace(&mut self.plugins[index], plugin);
+        self.refresh_updated_plugin_assets(&previous, &incoming);
+        let saved = self
+            .record_plugin_asset_identity(index)
+            .and_then(|()| self.persist());
+        if let Err(error) = saved {
+            self.plugins[index] = prior_plugin;
+            self.actions = prior_actions;
+            self.library = prior_library;
+            self.slots = prior_slots;
+            self.plugin_asset_ids = prior_assets;
+            for (id, slots) in prior_devices {
+                self.other_devices.get_mut(&id).unwrap().slots = slots;
+            }
+            return Err(error);
         }
+        // Use the old sender and action ownership for lifecycle cleanup; the
+        // replacement can register only after the old runtime has been reaped.
+        let replacement = std::mem::replace(&mut self.plugins[index], prior_plugin);
+        let updated_actions = std::mem::replace(&mut self.actions, prior_actions);
+        for device in self.device_ids() {
+            if let Err(error) = self.with_device(&device, |host| {
+                host.prepare_plugin_restart(index, id);
+                for slot in host.slots.iter().flat_map(Slot::visible_flatten) {
+                    if previous.iter().any(|action| action.uuid == slot.uuid) {
+                        host.emit(slot, "willDisappear", json!({}));
+                    }
+                }
+                Ok(())
+            }) {
+                self.log(format!("Plugin restart cleanup: {error:#}"));
+            }
+        }
+        let retired = std::mem::replace(&mut self.plugins[index], replacement);
+        self.actions = updated_actions;
+        self.retire_plugin_process(retired);
+        self.refresh_localizations();
+        self.refresh_previous_plugins();
+        for device in self.device_ids() {
+            self.with_device(&device, |host| host.refresh_page_impl(false))?;
+        }
+        if self
+            .retiring_plugins
+            .get(&root)
+            .is_some_and(|task| !task.is_finished())
+        {
+            self.pending_plugin_launches.insert(root);
+            self.plugins[index].runtime = Runtime::starting();
+            return Ok(());
+        }
+        let devices = self.registration_devices();
+        let result = launch_plugin(
+            &mut self.plugins[index],
+            &devices,
+            self.port,
+            &state,
+            self.language,
+        );
         if let Some(redraw) = &self.redraw {
             redraw();
         }
@@ -451,6 +608,37 @@ impl Host {
         }
     }
     pub(super) fn monitor_plugins(&mut self) {
+        self.retiring_plugins.retain(|_, task| !task.is_finished());
+        let ready: Vec<_> = self
+            .pending_plugin_launches
+            .iter()
+            .filter(|path| !self.retiring_plugins.contains_key(*path))
+            .cloned()
+            .collect();
+        for root in ready {
+            self.pending_plugin_launches.remove(&root);
+            if let Some(index) = self
+                .plugins
+                .iter()
+                .position(|plugin| plugin.root == root && self.plugin_enabled(plugin))
+                && let Some(state) = self.state_path.parent()
+            {
+                let devices = self.registration_devices();
+                if let Err(error) = launch_plugin(
+                    &mut self.plugins[index],
+                    &devices,
+                    self.port,
+                    state,
+                    self.language,
+                ) {
+                    self.log(format!("Plugin restart failed: {error:#}"));
+                }
+                if let Some(redraw) = &self.redraw {
+                    redraw();
+                }
+            }
+        }
+        let now = Instant::now();
         let mut exited = Vec::new();
         let mut waiting = Vec::new();
         for (index, plugin) in self.plugins.iter_mut().enumerate() {
@@ -485,7 +673,7 @@ impl Host {
                     plugin.runtime.error = Some(message.clone());
                     waiting.push(format!("{}: {message}", plugin.id));
                 }
-                Ok(None) => {}
+                Ok(None) => plugin.runtime.observe_healthy(now),
             }
         }
         for (index, message) in exited {
@@ -494,6 +682,7 @@ impl Host {
             plugin.sender = None;
             plugin.registration = uuid::Uuid::new_v4().to_string();
             plugin.runtime.fail(message.clone());
+            plugin.runtime.schedule_retry(now);
             let id = plugin.id.clone();
             let log = plugin
                 .runtime
@@ -503,6 +692,16 @@ impl Host {
                 .map(|p| p.to_string_lossy().into_owned());
             let tail = log.map(|name| self.child_log(&name)).unwrap_or_default();
             self.log(format!("Plugin {id}: {message} {tail}"));
+            // Retire held inputs and inspector ownership immediately; a late
+            // release must not reach the replacement process after its delay.
+            for device in self.device_ids() {
+                if let Err(error) = self.with_device(&device, |host| {
+                    host.prepare_plugin_restart(index, &id);
+                    Ok(())
+                }) {
+                    self.log(format!("Plugin crash cleanup: {error:#}"));
+                }
+            }
             if let Some(redraw) = &self.redraw {
                 redraw();
             }
@@ -513,12 +712,141 @@ impl Host {
                 redraw();
             }
         }
+        let ready: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|plugin| {
+                self.plugin_enabled(plugin)
+                    && plugin.child.is_none()
+                    && plugin.runtime.retry_at.is_some_and(|at| at <= now)
+            })
+            .map(|plugin| (plugin.id.clone(), plugin.runtime.retry_attempts))
+            .collect();
+        for (id, attempts) in ready {
+            let index = self.plugins.iter().position(|p| p.id == id).unwrap();
+            self.log(format!(
+                "Automatically restarting plugin {id}, attempt {attempts}/3"
+            ));
+            let result = self.restart_plugin(&id);
+            // restart_plugin replaces metadata/runtime and defaults to a fresh
+            // manual budget. Automatic recovery must retain its attempt count.
+            self.plugins[index].runtime.retry_attempts = attempts;
+            if let Err(error) = result {
+                self.log(format!("Automatic restart failed for {id}: {error:#}"));
+                // Invalid metadata or an unavailable runtime needs repair.
+                // Retry only actual child exits, never repeated load failures.
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_install_checks_collisions_and_removes_publication_on_failed_save() {
+        let state = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir_in(state.path()).unwrap();
+        let source = stage.path().join("additional.sdPlugin");
+        fs::create_dir(&source).unwrap();
+        let manifest = source.join("manifest.json");
+        let mut host = crate::host::tests::fixture(state.path());
+        for (id, action) in [
+            ("test.plugin", "fresh.action"),
+            ("fresh.plugin", "test.action"),
+        ] {
+            fs::write(
+                &manifest,
+                json!({"UUID":id,"Actions":[{"UUID":action}]}).to_string(),
+            )
+            .unwrap();
+            assert!(host.install_validated_plugin(&source, true).is_err());
+            assert!(source.is_dir());
+            assert!(!state.path().join("plugins/additional.sdPlugin").exists());
+        }
+        fs::write(
+            &manifest,
+            json!({"UUID":"fresh.plugin","Actions":[{"UUID":"fresh.action"}]}).to_string(),
+        )
+        .unwrap();
+        let state_path = state.path().join("invalid-session");
+        fs::create_dir(&state_path).unwrap();
+        host.state_path = state_path;
+        assert!(host.install_validated_plugin(&source, true).is_err());
+        assert!(!state.path().join("plugins/additional.sdPlugin").exists());
+        assert_eq!(host.plugins.len(), 1);
+        assert!(
+            !host
+                .actions
+                .iter()
+                .any(|action| action.uuid == "fresh.action")
+        );
+    }
+
+    #[test]
+    fn restart_save_failure_preserves_the_old_registration_and_actions() {
+        let state = tempfile::tempdir().unwrap();
+        let mut host = crate::host::tests::fixture(state.path());
+        fs::write(
+            state.path().join("manifest.json"),
+            json!({"UUID":"test.plugin","Actions":[{"UUID":"fresh.action"}]}).to_string(),
+        )
+        .unwrap();
+        let blocked = state.path().join("invalid-session");
+        fs::create_dir(&blocked).unwrap();
+        host.state_path = blocked;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        host.plugins[0].sender = Some(sender);
+        host.plugins[0].runtime.session = Some("old-session".into());
+        let registration = host.plugins[0].registration.clone();
+        assert!(host.restart_plugin("test.plugin").is_err());
+        assert!(host.plugin_session_current(0, &registration, "old-session"));
+        assert!(
+            host.actions
+                .iter()
+                .any(|action| action.uuid == "test.action")
+        );
+        assert!(
+            !host
+                .actions
+                .iter()
+                .any(|action| action.uuid == "fresh.action")
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn crash_budget_survives_short_connections_and_resets_after_a_healthy_minute() {
+        let now = Instant::now();
+        let mut runtime = Runtime::starting();
+        for seconds in [1, 2, 4] {
+            runtime.fail("Exit 23".into());
+            runtime.schedule_retry(now);
+            assert_eq!(runtime.retry_at, Some(now + Duration::from_secs(seconds)));
+            let attempts = runtime.retry_attempts;
+            runtime.status = "connected";
+            runtime.connected_at = Some(now);
+            runtime.observe_healthy(now + Duration::from_secs(59));
+            assert_eq!(runtime.retry_attempts, attempts);
+        }
+        runtime.fail("Exit 23".into());
+        runtime.schedule_retry(now);
+        assert_eq!(runtime.status, "failed");
+        assert!(runtime.retry_at.is_none());
+        assert!(runtime.error.as_ref().unwrap().contains("3 attempts"));
+        runtime.status = "disconnected";
+        runtime.connected_at = None;
+        runtime.observe_healthy(now + Duration::from_secs(120));
+        assert_eq!(runtime.retry_attempts, 3);
+        runtime.status = "connected";
+        runtime.connected_at = Some(now);
+        runtime.observe_healthy(now + Duration::from_secs(60));
+        assert_eq!(runtime.retry_attempts, 0);
+        runtime.fail("Later crash".into());
+        runtime.schedule_retry(now);
+        assert_eq!(runtime.retry_attempts, 1);
+    }
+
     #[test]
     fn disabled_preference_is_durable_and_failed_save_does_not_disrupt_runtime() {
         let root = tempfile::tempdir().unwrap();
@@ -530,6 +858,8 @@ mod tests {
         host.plugins[0].registration = "old-launch".into();
         host.plugins[0].runtime.session = Some("old-session".into());
         host.plugins[0].runtime.status = "connected";
+        host.plugins[0].runtime.retry_attempts = 2;
+        host.plugins[0].runtime.retry_at = Some(Instant::now() + Duration::from_secs(4));
         let state_path = host.state_path.clone();
         host.state_path = root.path().join("missing/session.json");
         let disable = json!({"id":id,"enabled":false,"expected_enabled":true});
@@ -541,6 +871,8 @@ mod tests {
         host.set_plugin_enabled(&disable).unwrap();
         assert!(!host.plugin_session_current(0, "old-launch", "old-session"));
         assert_eq!(host.plugins[0].runtime.status, "disabled");
+        assert!(host.plugins[0].runtime.retry_at.is_none());
+        assert_eq!(host.plugins[0].runtime.retry_attempts, 0);
         assert!(host.plugins[0].sender.is_none() && host.plugins[0].child.is_none());
         assert_eq!(
             serde_json::to_value(host.device_records()).unwrap(),
@@ -662,8 +994,10 @@ mod tests {
         host.plugins[0].runtime.log_path = Some(log);
         host.monitor_children();
         assert!(host.plugins[0].child.is_none());
-        assert_eq!(host.plugins[0].runtime.status, "failed");
+        assert_eq!(host.plugins[0].runtime.status, "retrying");
+        assert_eq!(host.plugins[0].runtime.retry_attempts, 1);
         assert!(host.logs.last().unwrap().contains("fixture failure detail"));
+        host.plugins[0].runtime.retry_at = Some(Instant::now() + Duration::from_secs(60));
         let count = host.logs.len();
         host.monitor_children();
         assert_eq!(host.logs.len(), count);

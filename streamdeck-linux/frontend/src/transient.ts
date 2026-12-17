@@ -7,7 +7,7 @@ export function getTextDraft(key: string) {
 }
 export function setTextDraft(key: string, value: TextDraft | undefined) {
   if (value) textDrafts[key] = value;
-  else delete textDrafts[key];
+  else if (!deleteExisting(textDrafts, key)) return;
   window.dispatchEvent(new Event("deckforge-draft-change"));
 }
 export function exportTextDrafts() {
@@ -28,12 +28,18 @@ export function clearTextDrafts(scope: string) {
       delete textDrafts[key];
   window.dispatchEvent(new Event("deckforge-draft-change"));
 }
+function deleteExisting(record: Record<string, unknown>, key: string) {
+  if (!Object.hasOwn(record, key)) return false;
+  delete record[key];
+  return true;
+}
 let formDrafts: Record<string, any> = {};
 export function getFormDraft(key: string) {
   return formDrafts[key];
 }
 export function setFormDraft(key: string, value: unknown) {
-  formDrafts[key] = value;
+  if (value !== undefined) formDrafts[key] = value;
+  else if (!deleteExisting(formDrafts, key)) return;
   window.dispatchEvent(new Event("deckforge-draft-change"));
 }
 export function exportFormDrafts() {
@@ -46,5 +52,7 @@ export function importFormDrafts(value: unknown) {
 export function clearDeviceFormDrafts(device: string) {
   delete formDrafts[`preferences:${device}`];
   delete formDrafts[`device-name:${device}`];
+  for (const key of Object.keys(formDrafts))
+    if (key.startsWith(`icon-composer:${device}:`)) delete formDrafts[key];
   window.dispatchEvent(new Event("deckforge-draft-change"));
 }

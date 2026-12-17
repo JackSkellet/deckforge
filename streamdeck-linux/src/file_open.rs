@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub enum Kind {
     Action,
     Profile,
+    Backup,
     Plugin,
     IconPack,
 }
@@ -19,9 +20,10 @@ pub fn kind(path: &Path) -> Result<Kind> {
     {
         Some("streamdeckaction") => Ok(Kind::Action),
         Some("streamdeckprofile") => Ok(Kind::Profile),
+        Some("streamdeckprofilesbackup") => Ok(Kind::Backup),
         Some("streamdeckplugin") => Ok(Kind::Plugin),
         Some("streamdeckiconpack") => Ok(Kind::IconPack),
-        _ => anyhow::bail!("Open a Stream Deck action, profile, plugin or icon-pack file"),
+        _ => anyhow::bail!("Open a Stream Deck action, profile, backup, plugin or icon-pack file"),
     }
 }
 pub fn parse(value: &str) -> Result<PathBuf> {
@@ -64,6 +66,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (extension, expected) in [
             ("STREAMDECKPLUGIN", Kind::Plugin),
+            ("STREAMDECKPROFILESbackup", Kind::Backup),
             ("sTrEaMdEcKiCoNpAcK", Kind::IconPack),
         ] {
             let path = dir.path().join(format!("space # %.{extension}"));

@@ -37,11 +37,11 @@ export function ProfileCopyDialog({
 }) {
   const targets = eligibleProfileTargets(draft.devices, draft.device);
   return (
-    <Modal title="Copy profile to device" onClose={onClose}>
+    <Modal title="Copy profile to device" onClose={onClose} closeDisabled={busy}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          onSubmit();
+          if (!busy) onSubmit();
         }}
       >
         <p>
@@ -113,7 +113,7 @@ export function ProfileCopyDialog({
           >
             {busy ? "Copying…" : "Copy profile"}
           </button>
-          <button type="button" onClick={onClose}>
+          <button type="button" onClick={onClose} disabled={busy}>
             Cancel
           </button>
         </div>

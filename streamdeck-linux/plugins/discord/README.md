@@ -73,15 +73,28 @@ original plugin. Permission errors remain visible rather than being treated as
 success.
 
 Notifications support unread counts, opening and cycling notifications, and
-clearing the local queue. Server statistics track messages and recent authors;
+clearing the local queue. Server Statistics shows its server image with selected
+message/user count badges and an explicit unknown online count. It tracks messages and recent authors;
 online counts require the server's public widget. Additional permissions require
 an explicit **Authorize required access** action in settings. Missing permissions
 and failed subscriptions stay visible.
 
 Local and user volume actions render live horizontal or vertical meters.
-Voice-channel avatar layouts and long-press notification actions remain unfinished;
-their imported settings are retained. These limitations are not exclusions from
-the project goal.
+Voice-channel artwork now supports Static server icons and Dynamic participant
+avatars with speaking/mute/deafen indicators. New Disconnect selections save the original `[leave]` value; imported `[leave]`
+and legacy empty-string actions both disconnect correctly. See [voice artwork](../../docs/DISCORD_AVATARS.md) for bounds, lifecycle,
+verification and remaining live-account/physical acceptance. Notification/statistics long-press
+settings are retained but disabled: static inspection found empty handlers in both
+original Discord 2.4 Windows and macOS builds, so they are not a demonstrated
+missing compatibility feature.
+
+Version 0.1.1 adds transient alerts when notification navigation has no target.
+Server Statistics Open waits up to 30 seconds for a first channel when the server
+is known, then navigates once. It cancels the pending request on expiry, action
+removal, settings changes, disconnect or revoked access. An unknown server alerts
+immediately. Nothing/Clear retain the existing explicit Linux settings policy.
+Changing settings during a held statistics/notification key cancels that press;
+a late release cannot execute the newly selected operation.
 
 Unit and mock integration tests exercise IPC framing, ping/reconnect, OAuth against
 a local test server, command routing, held-control cleanup and private storage.

@@ -18,6 +18,7 @@ const output = path.resolve(
   opt("--output", "../evidence/discord-pi-audit/native"),
 );
 const negative = args.includes("--expect-blank");
+const onlyAction = opt("--action", null);
 const schema = JSON.parse(
   fs.readFileSync(path.join(source, "fields.json"), "utf8"),
 );
@@ -110,7 +111,7 @@ const payload = {
   try {
     for (const action of negative
       ? ["com.elgato.discord.serverstats"]
-      : Object.keys(schema)) {
+      : onlyAction ? [onlyAction] : Object.keys(schema)) {
       const dir = path.join(temp, action);
       fs.cpSync(source, dir, { recursive: true });
       const endpoint = `http://127.0.0.1:${server.address().port}/proof`;
@@ -120,7 +121,7 @@ const payload = {
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const change=async(key,value)=>{const input=document.getElementById('setting-'+key);if(!input||input.disabled)throw Error('Editable control missing: '+key);input.value=String(value);input.dispatchEvent(new Event('change',{bubbles:true}));await pause(70)};
 if(document.getElementById('setting-server')){await change('server','g1');if(settings.serverName!=='Alpha guild')throw Error('Server name companion missing');if(action.endsWith('.channel.voice')&&Object.hasOwn(settings,'channel'))throw Error('Server selection implicitly configured Disconnect')}
-if(document.getElementById('setting-channel')){const id=action.endsWith('.channel.voice')?'c2':'c1';await change('channel',id);if(settings.channel!==id)throw Error('Named channel did not save');if(action.endsWith('.channel.voice'))await change('channel','')}
+if(document.getElementById('setting-channel')){const id=action.endsWith('.channel.voice')?'c2':'c1';await change('channel',id);if(settings.channel!==id)throw Error('Named channel did not save');if(action.endsWith('.channel.voice')){await change('channel','');if(settings.channel!=='[leave]')throw Error('Disconnect must save the native portable sentinel')}}
 if(document.getElementById('setting-guild_id')){await change('guild_id','g1');await change('sound_id','manual-sound');await change('sound_name','Fixture metadata')}
 if(document.getElementById('setting-input')){await change('input','mic1');await change('output','sp1');if(settings.inputname!=='Fixture microphone'||settings.outputname!=='Fixture speakers')throw Error('Device companion names missing');await change('mode','input');if(!document.querySelector('[data-field=output]').hidden)throw Error('Audio mode did not hide output')}
 if(document.getElementById('setting-user_mode'))await change('user_mode','specific');
@@ -128,6 +129,7 @@ if(document.getElementById('setting-user')){await change('user','u1');if(setting
 if(document.getElementById('setting-volAdjustValue')){await change('mode','adjust');await change('volAdjustValue',25);if(settings.volAdjustValue!==24)throw Error('Positive percent encoding incorrect');await change('mode','set');await change('volSetValue',100)}
 if(document.getElementById('setting-volValue'))await change('volValue',3);
 if(document.getElementById('setting-volume'))await change('volume',3);
+if(action.endsWith('.channel.voice')){await change('icon','dynamic');if(settings.icon!=='dynamic')throw Error('Dynamic voice artwork did not save')}
 if(document.getElementById('setting-select-users'))await change('select-users','active');
 if(document.getElementById('setting-select-press'))await change('select-press','clear');
 if(!settings.future?.retained)throw Error('Unknown setting lost');
@@ -136,7 +138,7 @@ if(!settings.future?.retained)throw Error('Unknown setting lost');
 const controlBounds=[...document.querySelectorAll('#fields input,#fields select')].filter(element=>element.getClientRects().length).map(element=>{const r=element.getBoundingClientRect();return{id:element.id,left:r.left,right:r.right,width:r.width,height:r.height}});
 if(innerWidth<550||document.documentElement.scrollWidth>innerWidth+1||controlBounds.some(r=>r.width<=0||r.height<=0||r.left<0||r.right>innerWidth+1))throw Error('Inspector controls overflow horizontally: '+JSON.stringify(controlBounds));
 const unavailable=[...document.querySelectorAll('#fields [data-field]')].filter(row=>row.querySelector('[data-key]')?.disabled||[...row.querySelectorAll('option')].some(option=>option.disabled)).map(row=>({field:row.dataset.field,notice:row.querySelector('.fieldnote')?.textContent}));
-if(unavailable.some(item=>!item.notice?.includes('not available')))throw Error('Unavailable control has no explanation');
+if(unavailable.some(item=>!item.notice || !/not available|does not implement/.test(item.notice)))throw Error('Unavailable control has no explanation');
 const fields=[...document.querySelectorAll('#fields [data-field]')].map(row=>({key:row.dataset.field,hidden:row.hidden,tag:row.querySelector('[data-key]')?.tagName,disabled:row.querySelector('[data-key]')?.disabled}));await realFetch(${JSON.stringify(endpoint)},{method:'POST',body:JSON.stringify({action,fields,fileFetchFailed,title:document.querySelector('#title').textContent,error:document.querySelector('#error').textContent,notes:document.querySelector('#fields').textContent,unknown:settings.future,settings,controlBounds,unavailable,viewport:[innerWidth,innerHeight],horizontal_overflow:false})})}catch(error){await realFetch(${JSON.stringify(endpoint)},{method:'POST',body:JSON.stringify({action,error:String(error)})})}},900)};`;
       fs.appendFileSync(path.join(dir, "app.js"), fixture);
       const log = fs.openSync(path.join(output, action + ".log"), "w");
@@ -243,7 +245,7 @@ const fields=[...document.querySelectorAll('#fields [data-field]')].map(row=>({k
       "PASS: native Discord property-inspector " +
         (negative
           ? "original blank form reproduced"
-          : "all17 action field schemas rendered"),
+          : `${reports.length} selected action field schemas rendered`),
     );
   } catch (error) {
     fs.writeFileSync(

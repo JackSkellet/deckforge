@@ -193,7 +193,7 @@ fn image(path: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+                "svg" | "png" | "apng" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
             )
         })
 }
@@ -269,9 +269,9 @@ pub fn load(root: &Path, reference: Option<&Path>) -> Result<Pack> {
         warnings,
     })
 }
-struct StoreLock(fs::File);
+pub(crate) struct StoreLock(fs::File);
 impl StoreLock {
-    fn acquire(destination: &Path) -> Result<Self> {
+    pub(crate) fn acquire(destination: &Path) -> Result<Self> {
         crate::package::reject_symlinks(destination)?;
         fs::create_dir_all(destination)?;
         let file = fs::OpenOptions::new()
@@ -310,7 +310,40 @@ struct Staged {
 }
 pub fn install(source: &Path, destination: &Path, reference: Option<&Path>) -> Result<Pack> {
     let _lock = StoreLock::acquire(destination)?;
-    let mut staged = stage(source, destination, reference)?;
+    publish(stage(source, destination, reference)?, destination)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OpenResult {
+    Installed { pack: Pack },
+    Review { review: Review },
+}
+
+/// File opening/import can propose a replacement; the installer stays no-overwrite.
+pub fn open_or_review(
+    source: &Path,
+    destination: &Path,
+    reference: Option<&Path>,
+) -> Result<OpenResult> {
+    let _lock = StoreLock::acquire(destination)?;
+    let staged = stage(source, destination, reference)?;
+    let target = destination.join(folder(&staged.root)?);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let current = load(&target, reference)?;
+            Ok(OpenResult::Review {
+                review: management::staged_review(source, &staged, Some(&current))?,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OpenResult::Installed {
+            pack: publish(staged, destination)?,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn publish(mut staged: Staged, destination: &Path) -> Result<Pack> {
     staged.pack.hidden = management::visibility(destination)
         .unwrap_or_default()
         .contains(&staged.pack.id)
@@ -455,11 +488,66 @@ pub fn thumbnail(
     ))
 }
 
+pub fn animation_preview(
+    destination: &Path,
+    id: &str,
+    path: &str,
+    reference: Option<&Path>,
+    expected: &str,
+) -> Result<Option<crate::key_animation::Preview>> {
+    let _lock = StoreLock::acquire(destination)?;
+    let path = asset(destination, id, path, reference, Some(expected))?;
+    let bytes = crate::resources::read_regular(&path)?.1;
+    crate::key_animation::Clip::decode(&bytes)?
+        .map(|clip| clip.preview())
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#a03264"/></svg>"##;
+    #[test]
+    fn animated_preview_checks_revision_and_preserves_source_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let source = fixture(root.path());
+        let bytes = crate::key_animation::tests::gif();
+        fs::write(source.join("icons/motion.gif"), &bytes).unwrap();
+        let destination = root.path().join("installed");
+        let pack = install(&source, &destination, None).unwrap();
+        let preview = animation_preview(&destination, &pack.id, "motion.gif", None, &pack.revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.frames.len(), 2);
+        assert_eq!(
+            fs::read(destination.join("org.test.icons.sdIconPack/icons/motion.gif")).unwrap(),
+            bytes
+        );
+        assert!(
+            animation_preview(&destination, &pack.id, "first.svg", None, &pack.revision)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            animation_preview(
+                &destination,
+                &pack.id,
+                "../manifest.json",
+                None,
+                &pack.revision
+            )
+            .is_err()
+        );
+        fs::write(
+            destination.join("org.test.icons.sdIconPack/icons/motion.gif"),
+            b"changed",
+        )
+        .unwrap();
+        assert!(
+            animation_preview(&destination, &pack.id, "motion.gif", None, &pack.revision).is_err()
+        );
+    }
     pub(super) fn fixture(root: &Path) -> PathBuf {
         let pack = root.join("org.test.icons.sdIconPack");
         fs::create_dir_all(pack.join("icons")).unwrap();

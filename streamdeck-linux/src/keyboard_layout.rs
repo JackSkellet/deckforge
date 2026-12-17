@@ -3,7 +3,10 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::{CString, c_char, c_void},
     fs::File,
-    os::fd::{AsFd, AsRawFd},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::FileExt,
+    },
     path::PathBuf,
     sync::{
         OnceLock,
@@ -89,42 +92,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Snapshot {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
                 fd,
                 size,
-            } => {
-                let result = (|| -> Result<Vec<u8>> {
-                    ensure!(
-                        (1..=1024 * 1024).contains(&size),
-                        "Desktop keymap exceeds 1 MiB"
-                    );
-                    let file = File::from(fd);
-                    ensure!(
-                        file.metadata()?.len() >= u64::from(size),
-                        "Truncated desktop keymap"
-                    );
-                    // The borrowed file offset is never changed. Wayland specifies private mapping.
-                    let map = unsafe {
-                        libc::mmap(
-                            std::ptr::null_mut(),
-                            size as usize,
-                            libc::PROT_READ,
-                            libc::MAP_PRIVATE,
-                            file.as_raw_fd(),
-                            0,
-                        )
-                    };
-                    ensure!(map != libc::MAP_FAILED, "Map desktop keyboard layout");
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(map.cast::<u8>(), size as usize).to_vec()
-                    };
-                    unsafe {
-                        libc::munmap(map, size as usize);
-                    }
-                    Ok(bytes)
-                })();
-                match result {
-                    Ok(map) => s.map = Some(map),
-                    Err(e) => s.error = Some(e.to_string()),
-                }
-            }
+            } => match read_keymap_fd(&File::from(fd), size) {
+                Ok(map) => s.map = Some(map),
+                Err(e) => s.error = Some(e.to_string()),
+            },
             wl_keyboard::Event::Keymap { .. } => {
                 s.error = Some("Unsupported desktop keymap format".into())
             }
@@ -135,6 +106,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Snapshot {
         }
     }
 }
+fn read_keymap_fd(file: &File, size: u32) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=1024 * 1024).contains(&size),
+        "Desktop keymap exceeds 1 MiB"
+    );
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, 0)
+        .context("Read desktop keyboard layout")?;
+    Ok(bytes)
+}
+
 fn read_map(connection: Connection, deadline: Instant) -> Result<Vec<u8>> {
     let mut queue = connection.new_event_queue();
     let q = queue.handle();
@@ -399,7 +381,7 @@ fn resolve_wayland(keys: &[u16]) -> Result<Vec<u16>> {
         Connection::from_socket(stream)?,
         Instant::now() + Duration::from_millis(150),
     )?;
-    let group: u32 = runtime.block_on(async {
+    let kde_group = runtime.block_on(async {
         tokio::time::timeout(Duration::from_millis(150), async {
             let connection = zbus::Connection::session().await?;
             let proxy = zbus::Proxy::new(
@@ -409,18 +391,42 @@ fn resolve_wayland(keys: &[u16]) -> Result<Vec<u16>> {
                 "org.kde.KeyboardLayouts",
             )
             .await?;
-            proxy.call("getLayout", &()).await
+            proxy.call::<_, _, u32>("getLayout", &()).await
         })
         .await
-        .context("Active keyboard layout query timed out")?
-        .context("Desktop layout mapping currently requires KDE Plasma")
-    })?;
-    Keymap::parse(&map)?.resolve(keys, group)
+        .ok()
+        .and_then(Result::ok)
+    });
+    resolve_wayland_group(&Keymap::parse(&map)?, keys, kde_group)
+}
+
+fn resolve_wayland_group(map: &Keymap, keys: &[u16], kde_group: Option<u32>) -> Result<Vec<u16>> {
+    map.resolve(keys, kde_group.unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn positional_keymap_read_preserves_offset_and_rejects_truncation() -> Result<()> {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"map\0")?;
+        assert_eq!(read_keymap_fd(&file, 4)?, b"map\0");
+        assert_eq!(file.stream_position()?, 4);
+        file.set_len(2)?;
+        assert!(read_keymap_fd(&file, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wayland_layout_defaults_to_first_group_without_kde() -> Result<()> {
+        let map = named("us,de", ",");
+        assert_eq!(resolve_wayland_group(&map, &[21], None)?, [21]);
+        assert_eq!(resolve_wayland_group(&map, &[21], Some(1))?, [44]);
+        Ok(())
+    }
+
     #[repr(C)]
     struct Names {
         rules: *const c_char,

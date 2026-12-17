@@ -4,7 +4,7 @@ Action Wheel is connected to the Rust host and native editor. Add **Action Wheel
 to a dial, then drop key actions onto its editor or use the action selector.
 **Show** selects a saved child for preview; **Wheel options** contains reverse
 rotation and the selected-title overlay. Child plugin inspectors remain available.
-Key Logic is a separate action and has not been implemented by this work.
+Key Logic is implemented separately; its gesture handling is not part of the wheel.
 
 Rotation uses the recovered paced selection model. Dial presses send ordinary
 keyDown/keyUp; centre taps use owned 100 ms pulses. Every wheel child stays live,
@@ -90,7 +90,26 @@ the cards. Carousel frame notifications run every 40 ms. The Rust renderer now u
 recovered 160 ms two-card and 320 ms multi-card transitions, including the native
 cubic Bézier, changing depth, opacity, size and rounded occlusion. See the
 [carousel implementation and evidence](WHEEL_ANIMATION.md). The separate touch
-press-animation curve still needs implementation.
+press animation now runs for 200 ms with 20 ms redraw deadlines: 100 ms from
+scale 1 to 0.8, then 100 ms back to 1, using OutQuint independently in each half.
+Retrigger resets to 1 and restarts. It applies to persistent front cards, while
+the carousel overlay remains separate. The 100 ms key pulse keeps its original
+ownership and timing.
+
+Static reference factory `0x1405b8a90` and return callback `0x1405b92b0` establish
+these defaults. `scale` and `animatedScale` share the same native field at offset
+`0xa8`; they do not multiply. Linux uses a single scalar: physical edges write
+0.8/1 immediately and an active touch timeline writes at its next deadline.
+Selection retains that visual timeline; hiding/removing a wheel, structural
+edits or device disconnect clear it. Complete native cancellation behavior for
+overlapping gestures and visibility changes remains unproven. These cleanup
+rules are the Linux ownership policy, not a claim of exact Windows behavior.
+Evidence: `target/wheel-press/native-reference/{findings.md,contract.json}`.
+Focused model/host tests cover the curve, release timing, retrigger, selection,
+physical overlap and hidden-wheel cleanup. `tests/wheel_press_interop.py` checks
+actual intermediate raster widths and one unchanged Counter activation;
+`tests/native_action_wheel_interop.py` checks native editor frames and restart
+in private HOME/XDG/network/Xvfb with no session bus or USB access.
 
 `ExtTitles` configures the child renderer with additional flags `0x600`
 (`0x4b` becomes `0x64b`) and enables a separate selected-title item over
@@ -112,6 +131,40 @@ deactivation loops visit the full child collection (`0x1402c4350` and
 `0x1402c42f0`). A wheel therefore needs live child contexts beyond the three
 currently drawn cards. Imported unavailable children must retain their records.
 Exact editor restrictions on nested action types remain a separate question.
+
+## Side-card backdrop blur
+
+The wheel now draws the separate blurred backdrop elements beneath its cards.
+With two children, both `[43,15,54,54]` and `[103,15,54,54]` regions are active for
+either selection. With three or more, the regions are `[21,15,54,54]` and
+`[125,15,54,54]`. Zero/one-child wheels have none. These regions stay fixed during
+carousel and press animation; child artwork remains sharp above them.
+
+The native compositor renders lower layers into each exact crop before filtering,
+then applies a radius9 rounded clip. It does not sample a radius-expanded area.
+The crop starts opaque black, so transparent background pixels cannot expose
+hidden RGB colors. The backdrop is applied at full opacity; the separate side
+card still has opacity0.6.
+
+Static tracing establishes sigma16 as three box radii15,15,16, all horizontal
+passes followed by all vertical passes. Edges reflect without repeating the edge
+pixel, and every pass rounds each channel to a byte. The Rust implementation is
+a small fixed-size sliding-window filter. The existing generic image blur differs
+in radii, pass order and edge handling, so it is not used for this effect.
+
+Evidence: `target/wheel-blur/native-reference/findings.md`, exported REA bundle
+and closed-session snapshot. The filter matches an independent slow convolution
+of the recovered contract; integer rounding was exhaustively checked against the
+native float rule over all possible sample sums. This is static-contract parity,
+not a claim of Windows screenshot equivalence. Rounded clipping/resampling and
+physical acceptance remain separate boundaries.
+
+`tests/wheel_blur_interop.py` imports patterned backgrounds and wheels with one,
+two and three children. The native fixture verifies smoothed exposed backdrops,
+sharp selected artwork, unchanged outside pixels, restart-identical frames,
+unknown fields and byte-exact original source assets on export. Existing native
+Counter/carousel editing and restart coverage also passes. Tests use private
+HOME/XDG/network/Xvfb, absent DBus and simulated devices.
 
 ## Evidence and verification
 
@@ -151,12 +204,15 @@ The existing Dial Stack workflow passes. The complete Action Trigger script now
 passes after adding the distinct Galleon profile model and testing each original
 fixture on its declared device.
 
-Remaining work includes native backdrop-blur and touch press-animation
-fidelity, the full native title-fallback matrix, rounded hit-test edge comparison,
+Remaining work includes native backdrop-blur, exact overlap/cancellation behavior,
+the full native title-fallback matrix, rounded hit-test edge comparison,
 manual hardware acceptance, and broader nested-action/editor parity. The current
-renderer shows the recovered carousel transitions, static layouts and physical
-pressed-card scale; it does not claim pixel-identical Windows rendering. Existing configured-slot drag/drop
-into the wheel and child appearance editing need further native UX coverage.
+renderer shows the recovered carousel transitions, static layouts, physical
+pressed-card scale and timed touch press feedback; it does not claim pixel-identical Windows rendering. Configured device-action drops into the wheel now have native DOM move/copy,
+Undo/Redo, restart and artwork-portability coverage; see
+[nested transfers](NESTED_CLIPBOARD.md). Physical pointer drag acceptance remains open. Selected children now expose
+the shared appearance editor with native font/icon, draft, sibling-isolation
+and restart/export coverage; see [action appearance](APPEARANCE.md).
 
 Verification update, 14 October 2026: the Galleon profile/model gap is resolved.
 The complete Action Trigger and soundboard suites now pass on their fixtures'

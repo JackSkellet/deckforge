@@ -1,5 +1,6 @@
 //! Page-owned encoder backgrounds retain archive provenance, including copied folders.
 use super::*;
+use std::{io::Read, os::unix::fs::OpenOptionsExt};
 
 type Key = (PathBuf, String, String, Model);
 #[derive(Default)]
@@ -96,12 +97,37 @@ impl Host {
             profile.pages.iter().any(|p| p.id == page_id),
             "Page missing"
         );
-        let page = profile.pages.iter().find(|p| p.id == page_id).unwrap();
-        ensure!(
-            page.raw.is_object()
-                && (page.raw["Controllers"].is_null() || page.raw["Controllers"].is_array()),
-            "Invalid page controller metadata"
-        );
+        let page = profile
+            .pages
+            .iter()
+            .find(|p| p.id == page_id)
+            .context("Page missing")?;
+        let mut raw = page.raw.clone();
+        ensure!(raw.is_object(), "Invalid page controller metadata");
+        if raw["Controllers"].is_null() {
+            raw["Controllers"] = if raw["Actions"].is_object() {
+                let actions = raw
+                    .as_object_mut()
+                    .context("Invalid page metadata")?
+                    .remove("Actions");
+                json!([{"Type":"Keypad","Actions":actions}])
+            } else {
+                json!([])
+            };
+        }
+        let controllers = raw["Controllers"]
+            .as_array_mut()
+            .context("Page Controllers must be an array")?;
+        let at = controllers
+            .iter()
+            .position(|c| c["Type"] == "Encoder")
+            .unwrap_or_else(|| {
+                controllers.push(json!({"Type":"Encoder","Actions":{}}));
+                controllers.len() - 1
+            });
+        let encoder = controllers[at]
+            .as_object_mut()
+            .context("Invalid Encoder controller")?;
         let path = request
             .get("path")
             .context("Background path or null is required")?;
@@ -109,9 +135,15 @@ impl Host {
             None
         } else {
             let path = Path::new(path.as_str().context("Background path must be text")?);
-            let metadata = fs::metadata(path).context("Read background metadata")?;
+            const LIMIT: u64 = 16 * 1024 * 1024;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .context("Open background image")?;
+            let metadata = file.metadata()?;
             ensure!(
-                metadata.is_file() && metadata.len() <= 16 * 1024 * 1024,
+                metadata.is_file() && metadata.len() <= LIMIT,
                 "Background must be a regular file no larger than 16 MiB"
             );
             let extension = path
@@ -126,7 +158,8 @@ impl Host {
                 ),
                 "Unsupported background image type"
             );
-            let bytes = fs::read(path)?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= 16 * 1024 * 1024, "Background exceeds 16 MiB");
             display::decode_image(&bytes, extension == "svg")
                 .context("Invalid background image")?;
@@ -172,34 +205,16 @@ impl Host {
             .iter_mut()
             .find(|p| p.id == page_id)
             .unwrap();
-        let old_raw = page.raw.clone();
-        let old_source = page.background_source.clone();
-        if page.raw["Controllers"].is_null() {
-            page.raw["Controllers"] = if page.raw["Actions"].is_object() {
-                let actions = page.raw.as_object_mut().unwrap().remove("Actions").unwrap();
-                json!([{"Type":"Keypad","Actions":actions}])
-            } else {
-                json!([])
-            };
-        }
-        let controllers = page.raw["Controllers"].as_array_mut().unwrap();
-        let at = controllers
-            .iter()
-            .position(|c| c["Type"] == "Encoder")
-            .unwrap_or_else(|| {
-                controllers.push(json!({"Type":"Encoder","Actions":{}}));
-                controllers.len() - 1
-            });
-        if let Some((image, source)) = &asset {
-            controllers[at]["Background"] = json!(image);
-            page.background_source = Some(source.clone());
+        if let Some((image, _)) = &asset {
+            encoder.insert("Background".into(), json!(image));
         } else {
-            controllers[at]
-                .as_object_mut()
-                .context("Invalid Encoder controller")?
-                .remove("Background");
-            page.background_source = None;
+            encoder.remove("Background");
         }
+        let old_raw = std::mem::replace(&mut page.raw, raw);
+        let old_source = std::mem::replace(
+            &mut page.background_source,
+            asset.as_ref().map(|(_, source)| source.clone()),
+        );
         if let Err(error) = self.persist() {
             let page = self
                 .library
@@ -447,6 +462,63 @@ mod tests {
         zip.finish().unwrap();
         bytes
     }
+    #[test]
+    fn background_rejects_fifo_and_invalid_controller_without_mutating_page() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(root.path());
+        let profile = host.library.active_profile.clone();
+        let page = host.library.active_page.clone();
+        host.library.current_mut().unwrap().model = Model::Plus;
+        let fifo = root.path().join("pipe.png");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let raw = host
+            .library
+            .current()
+            .unwrap()
+            .pages
+            .iter()
+            .find(|p| p.id == page)
+            .unwrap()
+            .raw
+            .clone();
+        let error = host
+            .set_controller_background(&json!({"profile":profile,"id":page,"path":fifo}))
+            .unwrap_err();
+        assert!(error.to_string().contains("regular file"));
+        let current = host
+            .library
+            .current_mut()
+            .unwrap()
+            .pages
+            .iter_mut()
+            .find(|p| p.id == page)
+            .unwrap();
+        assert_eq!(current.raw, raw);
+        current.raw = json!({"Controllers":42,"Actions":{"0,0":{"Future":true}}});
+        let before = current.raw.clone();
+        assert!(
+            host.set_controller_background(&json!({"profile":profile,"id":page,"path":null}))
+                .is_err()
+        );
+        assert_eq!(
+            host.library
+                .current()
+                .unwrap()
+                .pages
+                .iter()
+                .find(|p| p.id == page)
+                .unwrap()
+                .raw,
+            before
+        );
+    }
+
     #[test]
     fn webp_background_updates_both_planes_and_stops_on_page_departure() {
         let root = tempfile::tempdir().unwrap();

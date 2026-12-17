@@ -148,10 +148,15 @@ impl Engine {
             cache: None,
         }
     }
-    pub fn update(&mut self, config: &Config, stop: &AtomicBool) -> Snapshot {
+    pub fn update(&mut self, config: &Config, meters_active: bool, stop: &AtomicBool) -> Snapshot {
         if Instant::now() >= self.catalog_at {
             self.catalog = discovery::Catalog::scan(stop);
-            self.catalog_at = Instant::now() + Duration::from_secs(5);
+            self.catalog_at = Instant::now()
+                + if meters_active {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(30)
+                };
         }
         let mut snapshot = Snapshot {
             applications: self.catalog.applications(&BTreeSet::new()),
@@ -160,7 +165,7 @@ impl Engine {
         };
         self.cache = None;
         self.meter_keys = meter_keys(config);
-        if !config.enabled {
+        if !config.enabled || !meters_active {
             self.clear_meters();
         }
         let result = (|| -> Result<()> {
@@ -194,20 +199,24 @@ impl Engine {
                 self.adopt_pending(&inv);
                 snapshot.connected = true;
                 self.update_memberships(&routing);
-                if config.enabled {
-                    let targets = self.meter_targets(config, &inv);
-                    self.trim_meters(&targets);
+                let mutated = if config.enabled {
+                    if meters_active {
+                        let targets = self.meter_targets(config, &inv);
+                        self.trim_meters(&targets);
+                    }
                     self.apply(
                         &mut connection,
                         &routing,
                         &mut inv,
                         &mut snapshot.warnings,
                         stop,
-                    )?;
+                    )?
                 } else {
-                    self.cleanup(&mut connection, &mut inv, &mut snapshot.warnings, stop)?;
+                    self.cleanup(&mut connection, &mut inv, &mut snapshot.warnings, stop)?
+                };
+                if mutated {
+                    inv = connection.inventory(stop)?;
                 }
-                inv = connection.inventory(stop)?;
                 let ids = self.verified_ids(&inv);
                 snapshot.sinks = inv
                     .sinks
@@ -244,10 +253,14 @@ impl Engine {
                         .collect(),
                 );
                 snapshot.active = config.enabled && !ids.is_empty();
-                if config.enabled {
+                if config.enabled && meters_active {
                     self.reconcile_meters(&mut connection, config, &inv, &mut snapshot.warnings);
                 }
-                snapshot.levels = self.levels(Instant::now());
+                snapshot.levels = if meters_active {
+                    self.levels(Instant::now())
+                } else {
+                    Levels::default()
+                };
                 self.cache = Some(gain::Cache {
                     config: config.clone(),
                     snapshot: snapshot.clone(),
@@ -273,7 +286,12 @@ impl Engine {
     }
     /// Apply only changed levels after fresh targeted identity checks. Routing
     /// changes/uncertain ownership return None so the caller does full inventory.
-    pub fn update_controls(&mut self, config: &Config, stop: &AtomicBool) -> Option<Snapshot> {
+    pub fn update_controls(
+        &mut self,
+        config: &Config,
+        meters_active: bool,
+        stop: &AtomicBool,
+    ) -> Option<Snapshot> {
         let cached = self.cache.as_ref()?;
         if !control::same_routing(&cached.config, config) || stop.load(Ordering::Acquire) {
             return None;
@@ -312,12 +330,26 @@ impl Engine {
             }
         }
         snapshot.config = config.clone();
-        snapshot.levels = self.levels(Instant::now());
+        snapshot.levels = if meters_active {
+            self.levels(Instant::now())
+        } else {
+            Levels::default()
+        };
         if let Some(cache) = &mut self.cache {
             cache.config = config.clone();
             cache.snapshot = snapshot.clone();
         }
         Some(snapshot)
+    }
+    /// Disconnect meter capture streams immediately when the editor closes,
+    /// including any streams still in PulseAudio/PipeWire's Creating state.
+    pub fn pause_meters(&mut self, stop: &AtomicBool) {
+        self.clear_meters();
+        if !stop.load(Ordering::Acquire)
+            && let Some(connection) = &mut self.connection
+        {
+            let _ = connection.close_meter_captures(stop);
+        }
     }
     /// Pump already-created meter streams only; no inventory or device lookup.
     pub fn poll_levels(&mut self, stop: &AtomicBool) -> Levels {
@@ -658,13 +690,49 @@ impl Engine {
         inv: &mut Inventory,
         warnings: &mut Vec<String>,
         stop: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let result = self.apply_graph(c, config, inv, warnings, stop);
+        if result.is_err()
+            && !self.paused.is_empty()
+            && c.context.get_state() == ContextState::Ready
+            && !stop.load(Ordering::Acquire)
+        {
+            // Refresh identities and mute state after a partly applied graph.
+            match c.inventory(stop) {
+                Ok(fresh) => {
+                    self.adopt_pending(&fresh);
+                    let owned = self.verified_ids(&fresh);
+                    recover_paused(&mut self.paused, &fresh, &owned, warnings, |name| {
+                        c.suspend(name, false, stop)
+                    });
+                    *inv = fresh;
+                    if let Err(error) = self.persist() {
+                        warnings.push(format!("Save mixer recovery state: {error:#}"));
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "Inspect mixer sinks after apply failure: {error:#}"
+                )),
+            }
+        }
+        result
+    }
+
+    fn apply_graph(
+        &mut self,
+        c: &mut Connection,
+        config: &Config,
+        inv: &mut Inventory,
+        warnings: &mut Vec<String>,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
         reject_monitor_cycles(config, inv)?;
         self.validate_patch_ports(&config.connections, inv)?;
         let plan = self.plan(config, inv, warnings);
         // Retain only identities still present; a new daemon can reuse indices.
         self.owned
             .retain(|(_, m)| inv.modules.iter().any(|actual| actual == m));
+        let mut graph_mutated = false;
         let changed = graph_requires_pause(&plan, &self.owned, &self.protected_modules(inv));
         if changed {
             for sink in &inv.sinks {
@@ -675,6 +743,7 @@ impl Engine {
                     self.paused.insert(sink.device.name.clone());
                     self.persist()?;
                     c.suspend(&sink.device.name, true, stop)?;
+                    graph_mutated = true;
                 }
             }
         }
@@ -684,16 +753,19 @@ impl Engine {
             .iter()
             .map(|ch| channel_sink(&self.namespace, &ch.id))
             .collect();
-        self.restore(c, inv, warnings, stop, |m| {
+        if self.restore(c, inv, warnings, stop, |m| {
             !retained_channels.contains(&m.target)
                 && !config.channels.iter().any(|ch| {
                     ch.apps
                         .iter()
                         .any(|selector| matches_app(selector, &m.identity))
                 })
-        })?;
+        })? {
+            graph_mutated = true;
+        }
         let protected = self.protected_modules(inv);
-        for index in (0..self.owned.len()).rev() {
+        for id in unload_order(&self.owned) {
+            let index = self.owned.iter().position(|(_, m)| m.id == id).unwrap();
             let (key, m) = &self.owned[index];
             if !plan
                 .iter()
@@ -705,12 +777,14 @@ impl Engine {
                         && !sink.muted
                     {
                         c.sink_mute(&sink.device.name, true, stop)?;
+                        graph_mutated = true;
                     }
                     warnings.push("An app or external audio route still uses an owned endpoint; it is retained to prevent default-device fallback".into());
                     continue;
                 }
                 c.unload(m.id, stop)?;
                 self.owned.remove(index);
+                graph_mutated = true;
             }
         }
         for spec in &plan {
@@ -746,6 +820,7 @@ impl Engine {
                     .insert(spec.key.clone(), (spec.name.clone(), spec.args.clone()));
                 self.persist()?;
                 let id = c.load(&spec.name, &spec.args, stop)?;
+                graph_mutated = true;
                 Module {
                     id,
                     name: spec.name.clone(),
@@ -759,9 +834,13 @@ impl Engine {
                 self.paused.insert(sink.clone());
                 self.persist()?;
                 c.suspend(sink, true, stop)?;
+                graph_mutated = true;
             }
         }
-        *inv = c.inventory(stop)?;
+        if graph_mutated {
+            *inv = c.inventory(stop)?;
+        }
+        let mut mutated = graph_mutated;
         for route in &config.routes {
             let key = format!("route:{}:{}", route.channel, route.mix);
             let module = self
@@ -783,6 +862,7 @@ impl Engine {
                     route.muted,
                     stop,
                 )?;
+                mutated = true;
             }
         }
         // Pulse/PipeWire may restore previous gains on newly created loopbacks.
@@ -811,6 +891,7 @@ impl Engine {
                 };
                 if !gain_matches(&input.volume, volume) || input.muted != muted {
                     c.input_gain(input.app.index, input.channels, volume, muted, stop)?;
+                    mutated = true;
                 }
             }
         }
@@ -823,6 +904,7 @@ impl Engine {
                 .context("Owned channel missing")?;
             if sink.muted || !gain_matches(&sink.volume, 100.0) {
                 c.sink_gain(&name, 100.0, false, stop)?;
+                mutated = true;
             }
         }
         for mix in &config.mixes {
@@ -835,10 +917,13 @@ impl Engine {
             ensure!(sink.channels == 2, "Owned mix channel layout changed");
             if !gain_matches(&sink.volume, mix.volume) || sink.muted != mix.muted {
                 c.sink_gain(&name, mix.volume, mix.muted, stop)?;
+                mutated = true;
             }
         }
         // Routes are ready before any newly selected source/app can reach a mix.
-        self.sync_apps(c, config, inv, warnings, stop)?;
+        if self.sync_apps(c, config, inv, warnings, stop)? {
+            mutated = true;
+        }
         for sink in self.paused.clone() {
             if inv.sinks.iter().any(|s| {
                 s.device.name == sink
@@ -846,10 +931,11 @@ impl Engine {
                         .is_some_and(|id| self.verified_ids(inv).contains(&id))
             }) {
                 c.suspend(&sink, false, stop)?;
+                mutated = true;
             }
             self.paused.remove(&sink);
         }
-        Ok(())
+        Ok(mutated)
     }
     fn update_memberships(&mut self, config: &Config) {
         let members = config
@@ -884,10 +970,11 @@ impl Engine {
         inv: &mut Inventory,
         warnings: &mut Vec<String>,
         stop: &AtomicBool,
-    ) -> Result<()> {
-        self.restore(c, inv, warnings, stop, |m| {
+    ) -> Result<bool> {
+        let restored = self.restore(c, inv, warnings, stop, |m| {
             selected_channel(config, &m.identity).is_ok_and(|channel| channel.is_none())
         })?;
+        let mut moved_any = false;
         let ids = self.verified_ids(inv);
         for input in &inv.inputs {
             if input.identity.client.is_none() || input.module.is_some_and(|m| ids.contains(&m)) {
@@ -953,10 +1040,16 @@ impl Engine {
                 },
             );
             self.persist()?;
-            c.move_app(input.app.index, &target, stop)?;
+            if !c.move_app_if_present(&input.identity, &target, stop)? {
+                self.moved.remove(&input.app.index);
+                warnings.push(format!("App {} ended while routing", input.app.name));
+            }
+            moved_any = true;
         }
-        *inv = c.inventory(stop)?;
-        Ok(())
+        if moved_any {
+            *inv = c.inventory(stop)?;
+        }
+        Ok(restored || moved_any)
     }
     fn restore(
         &mut self,
@@ -965,7 +1058,8 @@ impl Engine {
         warnings: &mut Vec<String>,
         stop: &AtomicBool,
         selected: impl Fn(&Moved) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut mutated = false;
         for id in self.moved.keys().copied().collect::<Vec<_>>() {
             let moved = self.moved.get(&id).unwrap().clone();
             if !selected(&moved) {
@@ -997,11 +1091,19 @@ impl Engine {
                 ));
                 continue;
             }
-            c.move_app(id, &moved.original, stop)?;
+            if !c.move_app_if_present(&moved.identity, &moved.original, stop)? {
+                warnings.push(format!(
+                    "App {} ended while restoring its output",
+                    current.app.name
+                ));
+            }
+            mutated = true;
             self.moved.remove(&id);
         }
-        *inv = c.inventory(stop)?;
-        Ok(())
+        if mutated {
+            *inv = c.inventory(stop)?;
+        }
+        Ok(mutated)
     }
     fn protected_modules(&self, inv: &Inventory) -> BTreeSet<u32> {
         let owned = self.verified_ids(inv);
@@ -1057,8 +1159,8 @@ impl Engine {
         inv: &mut Inventory,
         warnings: &mut Vec<String>,
         stop: &AtomicBool,
-    ) -> Result<()> {
-        self.restore(c, inv, warnings, stop, |_| true)?;
+    ) -> Result<bool> {
+        let mut mutated = self.restore(c, inv, warnings, stop, |_| true)?;
         let protected = self.protected_modules(inv);
         if !protected.is_empty() {
             warnings.push(
@@ -1069,10 +1171,12 @@ impl Engine {
         for sink in &inv.sinks {
             if sink.module.is_some_and(|id| protected.contains(&id)) && !sink.muted {
                 c.sink_mute(&sink.device.name, true, stop)?;
+                mutated = true;
             }
         }
 
-        for index in (0..self.owned.len()).rev() {
+        for id in unload_order(&self.owned) {
+            let index = self.owned.iter().position(|(_, m)| m.id == id).unwrap();
             let (_, m) = &self.owned[index];
             if !inv.modules.iter().any(|actual| actual == m) {
                 self.owned.remove(index);
@@ -1083,8 +1187,9 @@ impl Engine {
             }
             c.unload(m.id, stop)?;
             self.owned.remove(index);
+            mutated = true;
         }
-        Ok(())
+        Ok(mutated)
     }
     pub fn shutdown(&mut self) {
         self.cache = None;
@@ -1107,6 +1212,40 @@ impl Drop for Engine {
         self.shutdown();
     }
 }
+fn unload_order(owned: &[(String, Module)]) -> Vec<u32> {
+    ["module-loopback", "module-remap-source", "module-null-sink"]
+        .into_iter()
+        .flat_map(|name| owned.iter().rev().filter(move |(_, m)| m.name == name))
+        .map(|(_, m)| m.id)
+        .collect()
+}
+
+fn recover_paused(
+    paused: &mut BTreeSet<String>,
+    inv: &Inventory,
+    owned: &BTreeSet<u32>,
+    warnings: &mut Vec<String>,
+    mut resume: impl FnMut(&str) -> Result<()>,
+) {
+    paused.retain(|name| {
+        let Some(sink) = inv.sinks.iter().find(|sink| {
+            sink.device.name == *name && sink.module.is_some_and(|id| owned.contains(&id))
+        }) else {
+            return false;
+        };
+        if sink.muted {
+            return true;
+        }
+        match resume(name) {
+            Ok(()) => false,
+            Err(error) => {
+                warnings.push(format!("Resume mixer sink {name}: {error:#}"));
+                true
+            }
+        }
+    });
+}
+
 /// A listening-only switch replaces its one loopback without interrupting the
 /// independent mix buses, fixed outputs, recorders or active peak streams.
 /// Adding/removing a read-only export alias likewise needs no bus suspension.
@@ -1257,10 +1396,32 @@ impl Connection {
                 !stop.load(Ordering::Acquire) && Instant::now() < end,
                 "Audio server connection cancelled/timed out"
             );
-            c.iterate()?;
-            thread::sleep(Duration::from_millis(2));
+            let remaining = end
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            c.wait_once(remaining)?;
         }
         Ok(c)
+    }
+    fn wait_once(&mut self, timeout: Duration) -> Result<()> {
+        let us = u64::try_from(timeout.as_micros()).unwrap_or(10_000).max(1);
+        if self
+            .mainloop
+            .prepare(Some(pulse::time::MicroSeconds(us)))
+            .is_err()
+            || self.mainloop.poll().is_err()
+            || self.mainloop.dispatch().is_err()
+        {
+            bail!("Audio event loop stopped");
+        }
+        ensure!(
+            !matches!(
+                self.context.get_state(),
+                ContextState::Failed | ContextState::Terminated
+            ),
+            "Audio server disconnected"
+        );
+        Ok(())
     }
     fn iterate(&mut self) -> Result<()> {
         for _ in 0..16 {
@@ -1294,16 +1455,17 @@ impl Connection {
     fn wait<T: ?Sized>(&mut self, op: &mut Operation<T>, stop: &AtomicBool) -> Result<()> {
         let end = (Instant::now() + TIMEOUT).min(self.deadline.unwrap_or(Instant::now() + TIMEOUT));
         while op.get_state() == OperationState::Running {
-            if stop.load(Ordering::Acquire) || Instant::now() >= end {
+            let now = Instant::now();
+            if stop.load(Ordering::Acquire) || now >= end {
                 op.cancel();
                 bail!("Mixer audio operation cancelled/timed out");
             }
-            if let Err(e) = self.iterate() {
+            let remaining = end
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            if let Err(e) = self.wait_once(remaining) {
                 op.cancel();
                 return Err(e);
-            }
-            if op.get_state() == OperationState::Running {
-                thread::sleep(Duration::from_millis(2));
             }
         }
         ensure!(
@@ -1567,6 +1729,29 @@ impl Connection {
         ensure!(*ok.borrow(), "Could not stage owned audio sink");
         Ok(())
     }
+    fn move_app_if_present(
+        &mut self,
+        identity: &Identity,
+        sink: &str,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        match self.move_app(identity.index, sink, stop) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                // The failure can also indicate a bad destination or timeout.
+                // Only a fresh inventory can establish that this stream is gone.
+                if self.inventory(stop).is_ok_and(|inv| {
+                    !inv.inputs
+                        .iter()
+                        .any(|input| input.identity.same_stream(identity))
+                }) {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
     fn move_app(&mut self, id: u32, sink: &str, stop: &AtomicBool) -> Result<()> {
         self.ready(stop)?;
         let ok = Rc::new(RefCell::new(false));
@@ -1671,6 +1856,79 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_modules_unload_in_dependency_order_even_after_adoption() {
+        let owned = [
+            (10, "module-loopback"),
+            (11, "module-remap-source"),
+            (12, "module-null-sink"),
+            (13, "module-loopback"),
+            (14, "module-null-sink"),
+        ]
+        .map(|(id, name)| {
+            (
+                id.to_string(),
+                Module {
+                    id,
+                    name: name.into(),
+                    args: String::new(),
+                },
+            )
+        });
+        assert_eq!(unload_order(&owned), [13, 10, 11, 14, 12]);
+    }
+
+    #[test]
+    fn recovery_resumes_surviving_owned_sinks_and_retries_failed_resumes() {
+        let inv = Inventory {
+            sinks: [
+                ("first", 1, false),
+                ("muted", 2, true),
+                ("next", 3, false),
+                ("foreign", 4, false),
+            ]
+            .into_iter()
+            .map(|(name, id, muted)| Sink {
+                device: Device {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                index: id,
+                module: Some(id),
+                channels: 2,
+                volume: ChannelVolumes::default(),
+                muted,
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let mut paused = ["first", "muted", "next", "foreign", "removed"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let mut warnings = vec![];
+        let mut attempted = vec![];
+        recover_paused(
+            &mut paused,
+            &inv,
+            &BTreeSet::from([1, 2, 3]),
+            &mut warnings,
+            |name| {
+                attempted.push(name.to_owned());
+                ensure!(name != "first", "resume rejected");
+                Ok(())
+            },
+        );
+        assert_eq!(attempted, ["first", "next"]);
+        assert_eq!(
+            paused,
+            ["first", "muted"].map(str::to_owned).into_iter().collect()
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("first"));
+    }
+
     #[test]
     fn quote_preserves_spaces_and_cannot_create_arguments() {
         assert_eq!(quote("Microphone FX"), "\"Microphone FX\"");

@@ -1,7 +1,7 @@
 //! Action Wheel: key-action children controlled by an encoder.
 use super::*;
 use crate::action_wheel::{self, Hit, Indicators, Rotation};
-use crate::wheel_animation::{Card as MovingCard, Carousel};
+use crate::wheel_animation::{Card as MovingCard, Carousel, Press};
 use anyhow::ensure;
 use image::Pixel;
 use std::cell::RefCell;
@@ -44,11 +44,16 @@ struct Animation {
     extended: bool,
     frames: RefCell<[Option<BTreeMap<usize, DynamicImage>>; 2]>,
 }
+struct PressVisual {
+    scale: f64,
+    animation: Option<(Press, Duration)>,
+}
 #[derive(Default)]
 pub(super) struct Runtime {
     animations: HashMap<String, Animation>,
     rotations: BTreeMap<String, Rotation>,
     indicators: HashMap<String, IndicatorState>,
+    presses: HashMap<String, PressVisual>,
 }
 impl Runtime {
     pub(super) fn next_due(&self) -> Option<Duration> {
@@ -56,15 +61,22 @@ impl Runtime {
             .values()
             .filter_map(Rotation::next_due)
             .chain(self.animations.values().map(|a| a.next_frame))
+            .chain(
+                self.presses
+                    .values()
+                    .filter_map(|p| p.animation.map(|(_, due)| due)),
+            )
             .min()
     }
     pub(super) fn stop_turns(&mut self) {
         self.rotations.clear();
         self.animations.clear();
+        self.presses.clear();
     }
     pub(super) fn cancel(&mut self, context: &str) {
         self.rotations.remove(context);
         self.animations.remove(context);
+        self.presses.remove(context);
     }
     pub(super) fn requires_hardware_plane(&self, slot: &Slot) -> bool {
         slot.visible_flatten()
@@ -110,6 +122,7 @@ impl Runtime {
         self.rotations.retain(|id, _| visible.contains(id));
         self.animations.retain(|id, _| visible.contains(id));
         self.indicators.retain(|id, _| visible.contains(id));
+        self.presses.retain(|id, _| visible.contains(id));
     }
 }
 impl Host {
@@ -133,6 +146,16 @@ impl Host {
     }
     pub(super) fn wheel_button(&mut self, slot: &Slot, pressed: bool) -> Result<()> {
         let index = model(slot)?.current;
+        // Native scale and animatedScale share one value. Physical edges write
+        // it immediately; an active touch animation writes on its next tick.
+        self.wheels
+            .presses
+            .entry(slot.context.clone())
+            .or_insert(PressVisual {
+                scale: 1.,
+                animation: None,
+            })
+            .scale = if pressed { 0.8 } else { 1. };
         let result = self.wheel_key_button(slot, index, pressed);
         if pressed
             && result.is_err()
@@ -157,6 +180,16 @@ impl Host {
             let y = u16::try_from(payload["tapPos"][1].as_u64().context("Missing tap y")?)?;
             match action_wheel::hit(wheel.children.len(), wheel.current, x, y) {
                 Some(Hit::Activate) => {
+                    let now = self.multi_clock.elapsed();
+                    let press = Press::new(now);
+                    self.wheels.presses.insert(
+                        slot.context.clone(),
+                        PressVisual {
+                            scale: 1.,
+                            animation: Some((press, press.next_frame(now).unwrap())),
+                        },
+                    );
+                    self.multi_notify.notify_one();
                     let result = self.adapter_pulse(slot, wheel.current, 1);
                     if result.is_err()
                         && let Some(child) =
@@ -209,7 +242,17 @@ impl Host {
             }
         }
         self.wheels.rotations.retain(|_, r| r.next_due().is_some());
-        let redraw = self.wheels.animations.values().any(|a| a.next_frame <= now);
+        let mut redraw = self.wheels.animations.values().any(|a| a.next_frame <= now);
+        self.wheels.presses.retain(|_, visual| {
+            if let Some((press, due)) = visual.animation
+                && due <= now
+            {
+                redraw = true;
+                visual.scale = press.scale(now).unwrap_or(1.);
+                visual.animation = press.next_frame(now).map(|next| (press, next));
+            }
+            visual.animation.is_some() || visual.scale != 1.
+        });
         self.wheels.animations.retain(|_, animation| {
             if let Some(next) = animation.timeline.next_frame(now) {
                 animation.next_frame = next;
@@ -247,22 +290,40 @@ impl Host {
         );
         let count = slot.children.first().map_or(0, Vec::len);
         ensure!(index < count, "Wheel selection is out of range");
+        let original = slot.clone();
+        let current_index = current(&original);
+        let saved_offset = (slot.settings["ControlOffset"].as_f64().unwrap_or(0.) as usize)
+            .min(count.saturating_sub(1));
+        let mut bar = self
+            .wheels
+            .indicators
+            .get(context)
+            .filter(|state| state.count == count && state.offset == saved_offset)
+            .map(|state| state.bar.clone())
+            .unwrap_or_else(|| Indicators::new(count, current_index, saved_offset));
+        bar.select(current_index);
+        bar.select(index);
+        let offset = bar.offset();
+        slot.settings["CurrentIdx"] = json!(index);
+        slot.settings["ControlOffset"] = json!(offset);
+        slot.raw["Settings"] = slot.settings.clone();
+        // Every wheel child remains live; selection does not change SDK lifecycle.
+        self.store_slot(slot);
+        if let Err(error) = self.persist() {
+            self.store_slot(original);
+            return Err(error);
+        }
         if cancel_turns {
             self.wheels.rotations.remove(context);
             self.wheels.animations.remove(context);
         }
-        self.wheels.sync(&self.slots);
-        let offset = if let Some(state) = self.wheels.indicators.get_mut(context) {
-            state.bar.select(index);
-            state.offset = state.bar.offset();
-            state.offset
-        } else {
-            0
-        };
+        self.wheels
+            .indicators
+            .insert(context.into(), IndicatorState { count, offset, bar });
         if self.model.capabilities().strip
             && let Some(movement) = movement
             && let Some(timeline) =
-                Carousel::new(count, current(&slot), movement, self.multi_clock.elapsed())
+                Carousel::new(count, current_index, movement, self.multi_clock.elapsed())
         {
             self.wheels.animations.insert(
                 context.into(),
@@ -271,18 +332,12 @@ impl Host {
                         .next_frame(self.multi_clock.elapsed())
                         .unwrap_or(timeline.end()),
                     timeline,
-                    split: display_targets::has_hardware(&slot),
-                    extended: slot.settings["ExtTitles"] == true,
+                    split: display_targets::has_hardware(&original),
+                    extended: original.settings["ExtTitles"] == true,
                     frames: RefCell::new([None, None]),
                 },
             );
         }
-        slot.settings["CurrentIdx"] = json!(index);
-        slot.settings["ControlOffset"] = json!(offset);
-        slot.raw["Settings"] = slot.settings.clone();
-        // Every wheel child remains live; selection does not change SDK lifecycle.
-        self.store_slot(slot);
-        self.persist()?;
         self.render()
     }
     pub(super) fn save_wheel(&mut self, context: &str, raw: Value) -> Result<()> {
@@ -318,19 +373,17 @@ impl Host {
                 );
             }
         }
-        if old.raw["Actions"] != parent.raw["Actions"] {
-            self.cancel_trigger(context);
-            self.wheels.rotations.remove(context);
-            self.wheels.animations.remove(context);
-            for child in old.flatten() {
-                if multiaction::container(&child.uuid) {
-                    self.cancel_multi(&child.context);
+        self.commit_container_change(&parent, |host| {
+            if old.raw["Actions"] != parent.raw["Actions"] {
+                host.cancel_trigger(context);
+                host.wheels.cancel(context);
+                for child in old.flatten() {
+                    if multiaction::container(&child.uuid) {
+                        host.cancel_multi(&child.context);
+                    }
                 }
             }
-        }
-        self.sync_visible();
-        self.library.update(&parent);
-        self.refresh_page()?;
+        })?;
         for child in parent.flatten().into_iter().skip(1) {
             if old
                 .find(&child.context)
@@ -393,7 +446,11 @@ pub(super) fn picture(
     let children = slot.children.first().map(Vec::as_slice).unwrap_or(&[]);
     let selected = current(slot);
     let extended = slot.settings["ExtTitles"] == true;
-    let pressed = display.wheel_pressed.contains(&slot.context);
+    let scale = display
+        .wheels
+        .presses
+        .get(&slot.context)
+        .map_or(1., |p| p.scale);
     let mut canvas = background
         .cloned()
         .or_else(|| display.encoder_backdrop(slot))
@@ -403,6 +460,7 @@ pub(super) fn picture(
                 .to_rgba8()
         })
         .unwrap_or_else(|| image::RgbaImage::from_pixel(200, 100, image::Rgba([0, 0, 0, 255])));
+    paint_backdrops(&mut canvas, children.len());
     let animation = display
         .wheels
         .animations
@@ -435,9 +493,9 @@ pub(super) fn picture(
         for card in action_wheel::cards(children.len(), selected) {
             let key = key_picture(display, &children[card.index], extended);
             let [mut x, mut y, mut w, mut h] = card.rect;
-            if pressed && card.hit == Hit::Activate {
-                let nw = w * 4 / 5;
-                let nh = h * 4 / 5;
+            if scale != 1. && card.hit == Hit::Activate {
+                let nw = (f64::from(w) * scale) as u32;
+                let nh = (f64::from(h) * scale) as u32;
                 x += (w - nw) / 2;
                 y += (h - nh) / 2;
                 w = nw;
@@ -487,7 +545,8 @@ pub(super) fn picture(
     let mut items = vec![json!({"key":"canvas","type":"pixmap","rect":[0,0,200,100]})];
     let mut style = None;
     let title = if let Some(child) = children.get(selected).filter(|_| extended) {
-        let mut selected_style = appearance::style(child, display.actions);
+        let mut selected_style =
+            appearance::style(child, display.actions, display.font_preferences);
         selected_style.font_style = if selected_style.italic() {
             "Bold Italic"
         } else {
@@ -511,12 +570,85 @@ pub(super) fn picture(
         style.as_ref(),
     )
 }
+/// The native wheel's dedicated lower-z elements sample their exact 54px
+/// rectangle before blurring. Both two-card regions remain enabled regardless
+/// of selection; carousel cards are a separate, later layer.
+fn paint_backdrops(canvas: &mut image::RgbaImage, count: usize) {
+    let positions: &[u32] = match count {
+        2 => &[43, 103],
+        3..=action_wheel::MAX_CHILDREN => &[21, 125],
+        _ => return,
+    };
+    for &x in positions {
+        let mut crop = image::imageops::crop_imm(canvas, x, 15, 54, 54).to_image();
+        // Native composition clears the lower-z image to opaque black before
+        // drawing the backdrop. Hidden RGB in transparent assets cannot leak.
+        for pixel in crop.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for channel in 0..3 {
+                pixel[channel] = ((u16::from(pixel[channel]) * alpha) / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+        let mut blurred = blur_backdrop(crop);
+        round(&mut blurred, 9, 1., false);
+        image::imageops::overlay(canvas, &blurred, i64::from(x), 15);
+    }
+}
+
+/// Native sigma16 uses three box radii15,15,16, all horizontal passes
+/// before all vertical passes. Reflect edge samples without repeating the edge
+/// pixel, and round each pass to bytes. Generic Gaussian helpers use different
+/// edge/radius/order policies, which are visible on these small crops.
+fn blur_backdrop(mut image: image::RgbaImage) -> image::RgbaImage {
+    debug_assert_eq!(image.dimensions(), (54, 54));
+    let mut output = image::RgbaImage::new(54, 54);
+    let reflected = |i: i32| if i < 0 { -i } else if i >= 54 { 106 - i } else { i } as u32;
+    for vertical in [false, true] {
+        for radius in [15, 15, 16] {
+            let diameter = (radius * 2 + 1) as u32;
+            for line in 0..54 {
+                let sample = |position| {
+                    let p = reflected(position);
+                    if vertical {
+                        image.get_pixel(line, p).0
+                    } else {
+                        image.get_pixel(p, line).0
+                    }
+                };
+                let mut sum = [0u32; 4];
+                for position in -radius..=radius {
+                    for (sum, value) in sum.iter_mut().zip(sample(position)) {
+                        *sum += u32::from(value);
+                    }
+                }
+                for position in 0..54 {
+                    let pixel = image::Rgba(sum.map(|s| ((s + diameter / 2) / diameter) as u8));
+                    if vertical {
+                        output.put_pixel(line, position as u32, pixel);
+                    } else {
+                        output.put_pixel(position as u32, line, pixel);
+                    }
+                    let removed = sample(position - radius);
+                    let added = sample(position + radius + 1);
+                    for channel in 0..4 {
+                        sum[channel] =
+                            sum[channel] - u32::from(removed[channel]) + u32::from(added[channel]);
+                    }
+                }
+            }
+            std::mem::swap(&mut image, &mut output);
+        }
+    }
+    image
+}
+
 fn key_picture(
     display: &display_targets::Display<'_>,
     child: &Slot,
     extended: bool,
 ) -> DynamicImage {
-    let mut style = appearance::style(child, display.actions);
+    let mut style = appearance::style(child, display.actions, display.font_preferences);
     if extended {
         style.show_title = false;
     }
@@ -665,6 +797,158 @@ fn round(layer: &mut image::RgbaImage, radius: u32, opacity: f32, border: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_wheel_selection_preserves_saved_selection_and_indicator() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut host, _receiver) = fixture(root.path(), 12);
+        let before = parent(&host);
+        let offset = host.wheels.indicators[&before.context].offset;
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(host.select_wheel(&before.context, 11, true).is_err());
+        assert_eq!(parent(&host).settings, before.settings);
+        assert_eq!(host.wheels.indicators[&before.context].offset, offset);
+    }
+
+    #[test]
+    fn backdrop_filter_matches_independent_reflected_three_pass_reference() {
+        use sha2::{Digest, Sha256};
+        let input = image::RgbaImage::from_fn(54, 54, |x, y| {
+            image::Rgba([
+                if x == 0 { 255 } else { 0 },
+                if (x / 5 + y / 7) % 2 == 0 { 0 } else { 255 },
+                ((x * 17 + y * 29) % 256) as u8,
+                ((x * 7 + y * 11) % 256) as u8,
+            ])
+        });
+        // Slow direct convolution of the recovered native contract, independent
+        // of this sliding-window implementation. Includes alpha and both edges.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(blur_backdrop(input).as_raw())),
+            "282ed548e3bb177f3bc433c17a23ad67b1c8608d699a632a1745dd466daa0700"
+        );
+    }
+
+    #[test]
+    fn backdrop_blur_samples_only_its_exact_rect_and_preserves_outside_pixels() {
+        let original = image::RgbaImage::from_fn(200, 100, |x, _| {
+            let c = if x / 4 % 2 == 0 { 0 } else { 255 };
+            image::Rgba([c, c, c, 255])
+        });
+        for count in [0, 1] {
+            let mut canvas = original.clone();
+            paint_backdrops(&mut canvas, count);
+            assert_eq!(canvas, original);
+        }
+        for (count, positions) in [(2, [43, 103]), (3, [21, 125])] {
+            let mut canvas = original.clone();
+            paint_backdrops(&mut canvas, count);
+            for &left in &positions {
+                let values: Vec<_> = (left + 10..left + 44)
+                    .map(|x| canvas.get_pixel(x, 40)[0])
+                    .collect();
+                assert!(values.iter().max().unwrap() - values.iter().min().unwrap() < 30);
+                assert_eq!(
+                    canvas.get_pixel(left, 15),
+                    original.get_pixel(left, 15),
+                    "Rounded corner must remain unclipped background"
+                );
+            }
+            for (x, y, pixel) in canvas.enumerate_pixels() {
+                if !(15..69).contains(&y)
+                    || !positions
+                        .iter()
+                        .any(|left| (*left..*left + 54).contains(&x))
+                {
+                    assert_eq!(*pixel, *original.get_pixel(x, y));
+                }
+            }
+            let mut isolated =
+                image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 0, 0, 255]));
+            for left in positions {
+                for y in 15..69 {
+                    for x in left..left + 54 {
+                        isolated.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                    }
+                }
+            }
+            paint_backdrops(&mut isolated, count);
+            for left in positions {
+                assert_eq!(
+                    isolated.get_pixel(left + 2, 40).0,
+                    [0, 0, 0, 255],
+                    "Blur sampled outside its source crop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_blur_composites_transparency_over_black_before_filtering() {
+        let mut hidden = image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 0, 0, 0]));
+        paint_backdrops(&mut hidden, 3);
+        assert_eq!(hidden.get_pixel(48, 40).0, [0, 0, 0, 255]);
+        assert_eq!(hidden.get_pixel(100, 40).0, [255, 0, 0, 0]);
+    }
+
+    #[test]
+    fn touch_press_frames_outlast_key_pulse_and_retrigger_without_duplicate_edges() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut host, mut peer) = fixture(root.path(), 2);
+        let slot = parent(&host);
+        while peer.try_recv().is_ok() {}
+        host.wheel_input(&slot, "touchTap", json!({"tapPos":[80,35]}))
+            .unwrap();
+        let press = host.wheels.presses[&slot.context].animation.unwrap().0;
+        let first = parent(&host).preview;
+        host.multi_clock = std::time::Instant::now() - (press.started + Duration::from_millis(60));
+        host.poll_wheels();
+        assert_ne!(first, parent(&host).preview);
+        assert!(host.wheels.presses[&slot.context].scale < 0.81);
+        host.multi_clock = std::time::Instant::now() - (press.started + Duration::from_millis(120));
+        host.poll_triggers();
+        host.poll_wheels();
+        assert!(!host.key_pulse_active(&slot.context));
+        assert!(host.wheels.presses[&slot.context].scale > 0.93);
+        assert!(host.wheels.presses[&slot.context].scale < 1.);
+        host.wheel_input(&slot, "touchTap", json!({"tapPos":[80,35]}))
+            .unwrap();
+        assert_eq!(host.wheels.presses[&slot.context].scale, 1.);
+        let second = host.wheels.presses[&slot.context].animation.unwrap().0;
+        host.multi_clock = std::time::Instant::now() - (second.end() + Duration::from_millis(1));
+        host.poll_triggers();
+        host.poll_wheels();
+        assert!(!host.wheels.presses.contains_key(&slot.context));
+        assert!(host.wheels.next_due().is_none());
+        let edges: Vec<_> = std::iter::from_fn(|| peer.try_recv().ok())
+            .filter_map(|v| v["event"].as_str().map(str::to_owned))
+            .filter(|e| e == "keyDown" || e == "keyUp")
+            .collect();
+        assert_eq!(edges, ["keyDown", "keyUp", "keyDown", "keyUp"]);
+    }
+    #[test]
+    fn press_scale_is_shared_with_physical_edges_and_removed_when_hidden() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut host, _peer) = fixture(root.path(), 2);
+        let slot = parent(&host);
+        host.wheel_button(&slot, true).unwrap();
+        assert_eq!(host.wheels.presses[&slot.context].scale, 0.8);
+        host.wheel_input(&slot, "touchTap", json!({"tapPos":[80,35]}))
+            .unwrap();
+        assert_eq!(host.wheels.presses[&slot.context].scale, 1.);
+        let press = host.wheels.presses[&slot.context].animation.unwrap().0;
+        host.wheel_button(&slot, false).unwrap();
+        host.multi_clock = std::time::Instant::now() - (press.started + Duration::from_millis(40));
+        host.poll_wheels();
+        assert!(host.wheels.presses[&slot.context].scale > 0.8);
+        assert!(host.wheels.presses[&slot.context].scale < 0.83);
+        host.select_wheel(&slot.context, 1, true).unwrap();
+        assert!(host.wheels.presses.contains_key(&slot.context));
+        host.library_command(&json!({"command":"page_create","name":"Away"}))
+            .unwrap();
+        assert!(host.wheels.presses.is_empty());
+        assert!(host.wheels.next_due().is_none());
+    }
     #[test]
     fn animation_updates_device_frames_and_page_changes_stop_the_timer() {
         let root = tempfile::tempdir().unwrap();

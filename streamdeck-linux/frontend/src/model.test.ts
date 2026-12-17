@@ -180,8 +180,14 @@ describe("action drafts", () => {
       title: "First",
     });
     const later = editDraft(draft, { title: "Second" });
-    expect(finishSave(later, draft)).toBe(later);
-    expect(finishSave(draft, draft).dirty).toBe(false);
+    const fresh = { ...slot, title: "First", settings: { count: 5 } };
+    const payload = { command: "appearance", state: slot.state };
+    expect(finishSave(later, draft, fresh, payload)).toMatchObject({
+      dirty: true, title: "Second", settings: { count: 5 },
+    });
+    expect(finishSave(draft, draft, fresh)).toMatchObject({
+      dirty: false, title: "First", settings: { count: 5 },
+    });
   });
   it("preserves vendor settings in exact host save commands", () => {
     const draft = editDraft(reconcileDraft(undefined, slot), {

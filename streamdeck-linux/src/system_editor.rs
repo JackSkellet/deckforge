@@ -13,6 +13,10 @@ const MEDIA: &str = "com.elgato.streamdeck.system.multimedia";
 /// None leaves configuration to the generic editor. Some(false) is a supported
 /// editor with no changes; merely displaying imported settings never rewrites them.
 pub fn edit(ui: &mut egui::Ui, uuid: &str, controller: &str, settings: &mut Value) -> Option<bool> {
+    if uuid == crate::bluetooth_volume::UUID {
+        ui.label("Sends the current system volume to the default Bluetooth headset. Select the headset as your default output in stereo playback mode. Keeps system mute unchanged.");
+        return Some(false);
+    }
     if uuid == HOTKEY_SWITCH && controller == "Keypad" {
         let mut changed = false;
         for (index, label) in [(0, "First shortcut"), (1, "Second shortcut")] {

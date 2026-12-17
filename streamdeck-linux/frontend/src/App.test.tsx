@@ -11,7 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import App from "./App";
 import { applyFixtureSettingsPatch } from "./fixture";
-import { importTextDrafts, importFormDrafts } from "./transient";
+import { importTextDrafts, importFormDrafts, exportTextDrafts, getFormDraft } from "./transient";
 import type { Snapshot, Slot, Action } from "./model";
 const counter = {
   uuid: "counter",
@@ -208,6 +208,14 @@ describe("desktop interactions", () => {
         baseline: true,
       }),
     );
+  });
+  it("saves opt-in clipboard restoration with a stale-write baseline", async () => {
+    snapshot.clipboard_restore = { enabled: false, delay_ms: 250 };
+    const user = userEvent.setup(); render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Preferences" }));
+    await user.click(screen.getByRole("button", { name: "Startup & about" }));
+    await user.click(screen.getByRole("checkbox", { name: "Restore clipboard after Text actions" }));
+    expect(request).toHaveBeenCalledWith("command", expect.objectContaining({ command: "clipboard_restore", settings: { enabled: true, delay_ms: 250 }, baseline: { enabled: false, delay_ms: 250 } }));
   });
   it("preserves multiline titles, inserts Enter without submitting, and saves explicit title intent", async () => {
     snapshot.slots[0].title = "Imported\nTitle";
@@ -442,6 +450,17 @@ describe("desktop interactions", () => {
     expect(
       request.mock.calls.some(([, payload]) => payload?.command === "remove"),
     ).toBe(false);
+  });
+  it("keeps the destination inspector selected while dragging another configured control", async () => {
+    snapshot.slots.push({...structuredClone(slot),context:"second",index:1,title:"Destination"});
+    render(<App />);
+    const source=await screen.findByRole("button",{name:"Key 1: Counter"});
+    const target=screen.getByRole("button",{name:"Key 2: Counter"});
+    fireEvent.click(target);
+    await waitFor(()=>expect(target.getAttribute("aria-pressed")).toBe("true"));
+    fireEvent.dragStart(source,{dataTransfer:{setData:vi.fn(),effectAllowed:"all"}});
+    expect(target.getAttribute("aria-pressed")).toBe("true");
+    expect(source.getAttribute("aria-pressed")).toBe("false");
   });
   it("sends occupied drag targets explicitly and uses Ctrl-drop for copies", async () => {
     snapshot.slots.push({
@@ -794,4 +813,154 @@ it("keeps one folder-exit panel across live snapshots and action selection", asy
     fireEvent.click(keys[i % 2]);
     expect(screen.getAllByText("Folder auto-exit")).toHaveLength(1);
   }
+});
+
+it("uses the post-save slot as the base of the next settings patch", async () => {
+  render(<App />);
+  const field = await screen.findByRole("spinbutton", { name: "incrementBy" });
+  fireEvent.change(field, { target: { value: "2" } });
+  snapshot.slots[0].settings.Future.remote = true;
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText("Action saved");
+  snapshot.slots[0].settings.Future.afterSave = 42;
+  fireEvent.change(field, { target: { value: "3" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(snapshot.slots[0].settings.incrementBy).toBe(3));
+  expect(request).toHaveBeenCalledWith("command", expect.objectContaining({
+    command: "settings_patch",
+    base: expect.objectContaining({ incrementBy: 2, Future: { keep: true, remote: true } }),
+  }));
+  expect(snapshot.slots[0].settings.Future.afterSave).toBe(42);
+});
+
+it("retries only the remaining command after an appearance commit and a settings failure", async () => {
+  const original = request.getMockImplementation()!;
+  let fail = true;
+  request.mockImplementation(async (method, payload) => {
+    if (method === "command" && payload.command === "settings_patch" && fail) {
+      fail = false;
+      throw Error("Settings write failed");
+    }
+    return original(method, payload);
+  });
+  render(<App />);
+  fireEvent.change(await screen.findByRole("textbox", { name: "Title" }), { target: { value: "Saved title" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "incrementBy" }), { target: { value: "2" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText("Settings write failed");
+  expect(snapshot.slots[0].title).toBe("Saved title");
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText("Action saved");
+  expect(request.mock.calls.filter(([method, payload]) => method === "command" && payload.command === "appearance")).toHaveLength(1);
+  expect(snapshot.slots[0].settings.incrementBy).toBe(2);
+});
+
+it("reverts invalid text even when the underlying action draft is clean", async () => {
+  render(<App />);
+  fireEvent.change(await screen.findByRole("spinbutton", { name: "incrementBy" }), { target: { value: "" } });
+  expect(screen.getByText("Unapplied text in editor")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Revert" }));
+  expect((screen.getByRole("spinbutton", { name: "incrementBy" }) as HTMLInputElement).value).toBe("1");
+  expect(screen.queryByText("Unapplied text in editor")).toBeNull();
+});
+
+it("reinitializes retained state, live updates, and readiness after a boot error", async () => {
+  const original = request.getMockImplementation()!;
+  request.mockImplementationOnce(() => Promise.reject(Error("Startup failed")));
+  request.mockImplementation((method, payload) =>
+    method === "ui_state_get" ? Promise.resolve({ search: "retained search" }) : original(method, payload),
+  );
+  const ready = vi.fn();
+  window.addEventListener("deckforge-ready", ready);
+  try {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry connection" }));
+    const title = await screen.findByRole("textbox", { name: "Title" });
+    await waitFor(() => expect(ready).toHaveBeenCalledOnce());
+    await act(async () => emit({ ...snapshot, slots: [{ ...snapshot.slots[0], title: "Live after retry" }] }));
+    expect((title as HTMLTextAreaElement).value).toBe("Live after retry");
+    expect(request.mock.calls.filter(([method]) => method === "ui_state_get")).toHaveLength(2);
+  } finally {
+    window.removeEventListener("deckforge-ready", ready);
+  }
+});
+
+it("keeps a newer pushed snapshot when a command refresh returns an older reply", async () => {
+  const original = request.getMockImplementation()!;
+  let finish!: (value: Snapshot) => void;
+  render(<App />);
+  const title = await screen.findByRole("textbox", { name: "Title" });
+  const stale = structuredClone(snapshot);
+  request.mockImplementation((method, payload) => method === "snapshot"
+    ? new Promise((resolve) => { finish = resolve; })
+    : original(method, payload));
+  fireEvent.click(screen.getByRole("button", { name: "Plugin settings ↗" }));
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  await act(async () => {
+    emit({ ...stale, slots: [{ ...stale.slots[0], title: "New push" }] });
+    finish(stale);
+  });
+  expect((title as HTMLTextAreaElement).value).toBe("New push");
+});
+
+it("keeps the baseline when a reverted folder override produces no save requests", async () => {
+  snapshot.library.folder_depth = 1;
+  render(<App />);
+  await screen.findByText("Folder auto-exit");
+  const inherits = screen.getByLabelText("Follow folder settings");
+  fireEvent.click(inherits);
+  fireEvent.click(inherits);
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await screen.findByText("Action saved");
+  expect(request.mock.calls.filter(([method]) => method === "command")).toHaveLength(0);
+  fireEvent.change(screen.getByRole("spinbutton", { name: "incrementBy" }), { target: { value: "4" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(request).toHaveBeenCalledWith("command", expect.objectContaining({
+    command: "settings_patch", base: slot.settings,
+  })));
+});
+
+it("coalesces a burst of edits and excludes large clean slots from persistence", async () => {
+  snapshot.slots.push({ ...slot, context: "large-clean", index: 1, settings: { large: "x".repeat(1024 * 1024) } });
+  render(<App />);
+  const title = await screen.findByRole("textbox", { name: "Title" });
+  request.mockClear();
+  for (const value of ["T", "Th", "The title"])
+    fireEvent.change(title, { target: { value } });
+  expect(request.mock.calls.filter(([method]) => method === "ui_state_set")).toHaveLength(0);
+  await waitFor(() => expect(request).toHaveBeenCalledWith("ui_state_set", {
+    state: expect.objectContaining({
+      drafts: { "counter-1": expect.objectContaining({ title: "The title", dirty: true }) },
+    }),
+  }));
+  expect(request.mock.calls.filter(([method]) => method === "ui_state_set")).toHaveLength(1);
+});
+
+it("clears root and child editor state on restore and reads the replacement snapshot", async () => {
+  const text = { text: "{", source: "{}" };
+  importTextDrafts({
+    "counter-1:Advanced settings": text, "removed-child/appearance/0:number:Font size": text,
+    "global-font-settings:number:Font size": text,
+  });
+  importFormDrafts({ "icon-composer:test:counter-1:0": { dirty: true }, "icon-composer:global": { dirty: true } });
+  snapshot.pending_backup_review = {
+    review_id: "review-one", path: "/profiles.backup", sha256: "sha", expected_library: "old",
+    current_profiles: 1, profiles: [], devices: [], unavailable_action_uuids: [],
+  };
+  const original = request.getMockImplementation()!;
+  request.mockImplementation(async (method, payload) => {
+    if (method === "profile_backups" && payload.operation === "restore") {
+      snapshot = { ...snapshot, pending_backup_review: null, slots: [{ ...slot, title: "Restored title" }] };
+      return { restored: true, recovery: "/recovery", refresh_errors: [] };
+    }
+    return original(method, payload);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Replace every device's profile library" }));
+  fireEvent.click(screen.getByRole("button", { name: "Restore profiles" }));
+  await screen.findByText(/Profiles restored/);
+  expect(exportTextDrafts()).toEqual({ "global-font-settings:number:Font size": text });
+  expect(getFormDraft("icon-composer:test:counter-1:0")).toBeUndefined();
+  expect(getFormDraft("icon-composer:global")).toEqual({ dirty: true });
+  expect((screen.getByRole("textbox", { name: "Title" }) as HTMLTextAreaElement).value).toBe("Restored title");
 });

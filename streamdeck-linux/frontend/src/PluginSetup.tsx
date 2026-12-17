@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { request } from "./bridge";
 import type { RecordValue } from "./model";
 import type { Run } from "./Panels";
@@ -23,31 +23,38 @@ export function PluginSetup({
     ? choice
     : actions[0]?.uuid;
   const obs = plugin.id === "com.elgato.obsstudio";
+  const requestId = useRef(0);
   async function checkBridge(operation = "status") {
+    const id = ++requestId.current;
     setPending(true);
     setError("");
     try {
-      setBridge(await request("obs_bridge", { operation }));
+      const value = await request<RecordValue>("obs_bridge", { operation });
+      if (id === requestId.current) setBridge(value);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (id === requestId.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setPending(false);
+      if (id === requestId.current) setPending(false);
     }
   }
   useEffect(() => {
     if (expanded && obs) void checkBridge();
-  }, [expanded, obs]);
+    else setPending(false);
+    return () => { requestId.current++; };
+  }, [expanded, obs, plugin.id]);
   async function open() {
+    if (pending || busy) return;
+    const id = ++requestId.current;
     setPending(true);
     setError("");
     setOpened(false);
     try {
-      if (await run({ command: "plugin_setup", id: plugin.id, uuid: selected }))
+      if (await run({ command: "plugin_setup", id: plugin.id, uuid: selected }) && id === requestId.current)
         setOpened(true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (id === requestId.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setPending(false);
+      if (id === requestId.current) setPending(false);
     }
   }
   return (

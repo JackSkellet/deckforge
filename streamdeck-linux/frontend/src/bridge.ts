@@ -14,39 +14,64 @@ declare global {
 const iconQueues = new WeakMap<DesktopBridge, ReturnType<typeof iconQueue>>();
 function iconQueue(bridge: DesktopBridge) {
   let active = 0;
-  const waiting: Array<() => void> = [];
-  const pending = new Map<string, Promise<unknown>>();
-  const drain = () => {
-    while (active < 4 && waiting.length) waiting.shift()!();
-  };
-  return (method: string, payload: unknown): Promise<unknown> => {
+  type Subscriber = { resolve: (value: unknown) => void; reject: (error: unknown) => void };
+  type Job = { key: string; method: string; payload: unknown; listeners: Set<Subscriber>; shared?: Promise<unknown> };
+  const waiting = new Set<Job>();
+  const pending = new Map<string, Job>();
+  function drain() {
+    for (const job of waiting) {
+      if (active === 4) break;
+      waiting.delete(job);
+      active++;
+      void (async () => {
+        try {
+          const value = await bridge.request(job.method, job.payload);
+          for (const listener of job.listeners) listener.resolve(value);
+        } catch (error) {
+          for (const listener of job.listeners) listener.reject(error);
+        } finally {
+          pending.delete(job.key);
+          active--;
+          drain();
+        }
+      })();
+    }
+  }
+  return (method: string, payload: unknown, signal?: AbortSignal): Promise<unknown> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const key = JSON.stringify([method, payload ?? {}]);
-    const existing = pending.get(key);
-    if (existing) return existing;
+    let job = pending.get(key);
+    if (!job) {
+      job = { key, method, payload, listeners: new Set() };
+      pending.set(key, job);
+      waiting.add(job);
+    }
+    const queued = job;
+    if (!signal && queued.shared) return queued.shared;
     const result = new Promise((resolve, reject) => {
-      waiting.push(() => {
-        active++;
-        void (async () => {
-          try {
-            resolve(await bridge.request(method, payload));
-          } catch (error) {
-            reject(error);
-          } finally {
-            pending.delete(key);
-            active--;
-            drain();
-          }
-        })();
-      });
+      const cleanup = () => signal?.removeEventListener("abort", abort);
+      const listener: Subscriber = {
+        resolve: (value) => { cleanup(); resolve(value); },
+        reject: (error) => { cleanup(); reject(error); },
+      };
+      function abort() {
+        queued.listeners.delete(listener);
+        if (!queued.listeners.size && waiting.delete(queued)) pending.delete(key);
+        listener.reject(signal?.reason);
+      }
+      queued.listeners.add(listener);
+      signal?.addEventListener("abort", abort, { once: true });
     });
-    pending.set(key, result);
+    if (!signal) queued.shared = result;
     drain();
     return result;
   };
 }
+
 export function request<T = any>(
   method: string,
   payload?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (!window.deckforge)
     return Promise.reject(
@@ -54,13 +79,20 @@ export function request<T = any>(
         "Open Deckforge from the installed desktop application. The native connection is unavailable.",
       ),
     );
-  if (method === "action_icon" || method === "application_icon" || (method === "icon_packs" && (payload as RecordValue)?.operation === "thumbnail")) {
+  if (
+    method === "action_icon" ||
+    method === "application_icon" ||
+    (method === "icon_packs" &&
+      (payload as RecordValue)?.operation === "thumbnail") ||
+    (method === "icon_composer" &&
+      (payload as RecordValue)?.operation === "asset")
+  ) {
     let queue = iconQueues.get(window.deckforge);
     if (!queue) {
       queue = iconQueue(window.deckforge);
       iconQueues.set(window.deckforge, queue);
     }
-    return queue(method, payload) as Promise<T>;
+    return queue(method, payload, signal) as Promise<T>;
   }
   return window.deckforge.request<T>(method, payload);
 }
@@ -70,6 +102,7 @@ export const pick = (kind: string) =>
   request<string | null>("pick_file", { kind });
 
 const globalCommands = new Set([
+  "font_preferences",
   "text_typing_setup",
   "text_typing_disable",
   "device_select",
@@ -87,6 +120,12 @@ const globalCommands = new Set([
   "reference_app",
   "mixer_refresh",
   "mixer_config",
+  "mixer_control",
+  "system_wake",
+  "multi_action_feedback",
+  "clipboard_restore",
+  "soundboard_refresh",
+  "soundboard_stop",
 ]);
 /** The caller passes the device captured by its UI event. Never read a mutable current-device global here. */
 export function scopedCommand(

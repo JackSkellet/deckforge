@@ -42,13 +42,14 @@ pub fn payload(event: &DragDropEvent, zoom: f64) -> Value {
                 result["kind"] = json!(match kind {
                     crate::file_open::Kind::Action => "action",
                     crate::file_open::Kind::Profile => "profile",
+                    crate::file_open::Kind::Backup => "backup",
                     crate::file_open::Kind::Plugin => "plugin",
                     crate::file_open::Kind::IconPack => "icon_pack",
                 });
             }
             Err(_) => {
                 result["error"] =
-                    json!("Drop a Stream Deck action, profile, plugin or icon-pack file.")
+                    json!("Drop a Stream Deck action, profile, backup, plugin or icon-pack file.")
             }
         }
     }
@@ -202,6 +203,7 @@ mod tests {
         for (path, kind) in [
             ("/tmp/p.streamDeckPlugin", "plugin"),
             ("/tmp/i.streamDeckIconPack", "icon_pack"),
+            ("/tmp/a.streamDeckProfilesBackup", "backup"),
         ] {
             let value = payload(
                 &DragDropEvent::Drop {

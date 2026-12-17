@@ -274,24 +274,26 @@ impl Host {
                 .saturating_sub(self.saver.started)
         };
         let image = animation.frame(elapsed);
-        for slot in &mut self.slots {
-            let picture = if slot.controller == "Keypad" {
-                crate::screensaver::key_crop(image, slot.index)?
-            } else {
-                crate::screensaver::strip_crop(image).crop_imm(
-                    u32::from(slot.index) * 200,
-                    0,
-                    200,
-                    100,
-                )
-            };
+        if self.needs_previews() {
+            for slot in &mut self.slots {
+                let picture = if slot.controller == "Keypad" {
+                    crate::screensaver::key_crop(image, slot.index)?
+                } else {
+                    crate::screensaver::strip_crop(image).crop_imm(
+                        u32::from(slot.index) * 200,
+                        0,
+                        200,
+                        100,
+                    )
+                };
+                let mut output = Cursor::new(Vec::new());
+                picture.write_to(&mut output, image::ImageFormat::Png)?;
+                slot.preview = STANDARD.encode(output.into_inner());
+            }
             let mut output = Cursor::new(Vec::new());
-            picture.write_to(&mut output, image::ImageFormat::Png)?;
-            slot.preview = STANDARD.encode(output.into_inner());
+            image.write_to(&mut output, image::ImageFormat::Png)?;
+            self.saver.preview = STANDARD.encode(output.into_inner());
         }
-        let mut output = Cursor::new(Vec::new());
-        image.write_to(&mut output, image::ImageFormat::Png)?;
-        self.saver.preview = STANDARD.encode(output.into_inner());
         if self
             .device_config
             .as_ref()

@@ -68,14 +68,16 @@ the normal input and profile-persistence paths remain independent.
 
 Raster resampling, font rendering and rounded hit-test edges are not claimed
 pixel-identical. Touch hit testing still uses the recovered settled card regions;
-reference hit behavior during motion needs further verification. Native backdrop
-blur is separate from card interpolation.
+reference hit behavior during motion needs further verification. Fixed backdrop
+blur is now applied below the moving-card layer using the recovered crop, filter
+and clipping contract; it does not blur or move with child artwork. See
+[side-card backdrops](ACTION_WHEEL.md#side-card-backdrop-blur).
 
-The separate named touch `press` animation has also been located at
-`0x1405b8a90`: defaults are duration 0.2 seconds, peak scale 0.8 and update interval
-20 ms, with a half-duration first timeline and completion callbacks. That return
-phase still needs tracing and implementation. Physical down/up retains the
-already implemented immediate 0.8/1.0 scale.
+The separate named touch `press` animation is implemented from the factory at
+`0x1405b8a90` and its return callback: duration 0.2 seconds, peak scale 0.8 and
+20 ms updates, with OutQuint easing in each 100 ms half. Physical down/up writes
+0.8/1.0 to the same scale value. See [press behavior and evidence](ACTION_WHEEL.md#rendering-and-indicators)
+for overlap and lifecycle boundaries.
 
 Selected Evidence IDs:
 

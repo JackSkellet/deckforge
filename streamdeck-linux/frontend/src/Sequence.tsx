@@ -1,7 +1,9 @@
+import { clearTextDrafts, setTextDraft } from "./transient";
 import { useId, useRef, useState, type DragEvent } from "react";
 import { isEditingTarget } from "./ActionEdit";
 import { CommandOutput } from "./CommandOutput";
 import { TypingAccess } from "./TypingAccess";
+import { EncoderAppearanceControls } from "./EncoderAppearanceControls";
 import type { MixerConfig } from "./Mixer";
 import {
   children,
@@ -49,6 +51,8 @@ export function Sequence({
   clipboardReady = true,
   readOnly = false,
   typingStatus,
+  onAppearance,
+  onCustomizeBackground,
 }: {
   scope?: string;
   folderPages?: [string, string][];
@@ -69,6 +73,8 @@ export function Sequence({
   clipboardReady?: boolean;
   readOnly?: boolean;
   typingStatus?: TypingStatus;
+  onAppearance?: (slot: Slot) => void;
+  onCustomizeBackground?: (slot: Slot) => void;
 }) {
   const owner = useId();
   const dragging = useRef<{index:number;branch:number;signature:string} | null>(null);
@@ -148,11 +154,28 @@ export function Sequence({
       return false;
     }
   }
-  function replace(index: number, entry: RecordValue) {
+  function childScope(entry: RecordValue, index: number) {
+    return `${scope}/${entry.ActionID ?? index}`;
+  }
+  function replace(index: number, entry: RecordValue | ((previous: RecordValue) => RecordValue)) {
     const values = clone(entries);
     while (values.length <= index) values.push({ Actions: [] });
-    values[index] = entry;
-    update(values);
+    const previous = values[index];
+    const next = typeof entry === "function" ? entry(previous) : entry;
+    values[index] = next;
+    if (update(values) && (previous.ActionID !== next.ActionID || previous.UUID !== next.UUID))
+      clearTextDrafts(childScope(previous, index));
+  }
+  function remove(index: number) {
+    if (trigger) replace(index, { Actions: [] });
+    else if (update(entries.filter((_, i) => i !== index))) {
+      clearTextDrafts(childScope(entries[index], index));
+      // Index-keyed legacy children after this entry have changed identity.
+      entries.slice(index + 1).forEach((entry, offset) => {
+        if (entry.ActionID == null) clearTextDrafts(childScope(entry, index + offset + 1));
+      });
+    }
+    setSelected(null);
   }
   function move(index: number, delta: number) {
     const values = clone(entries);
@@ -162,15 +185,18 @@ export function Sequence({
     update(values);
     setSelected(next);
   }
+  const slotType = "application/x-deckforge-slot";
   const actionType = "application/x-deckforge-action";
   const stepType = "application/x-deckforge-sequence-step";
   function dragOver(event: DragEvent<HTMLElement>, index: number) {
     const step = event.dataTransfer.types.includes(stepType);
-    if (!step && !event.dataTransfer.types.includes(actionType)) return;
+    const slot = event.dataTransfer.types.includes(slotType);
+    if (!step && !slot && !event.dataTransfer.types.includes(actionType)) return;
     event.stopPropagation();
     if (readOnly || event.currentTarget.closest("fieldset:disabled") || (step && (trigger || !dragging.current))) return;
+    if (slot && (!clipboardReady || !runtime || !clipboardRun)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = step ? "move" : "copy";
+    event.dataTransfer.dropEffect = step || (slot && !event.ctrlKey && !event.metaKey) ? "move" : "copy";
     setDropIndex(index);
     const panel=event.currentTarget.closest<HTMLElement>(".inspector-fields");
     if(panel && panel.scrollHeight>panel.clientHeight){
@@ -181,9 +207,22 @@ export function Sequence({
   }
   function drop(event: DragEvent<HTMLElement>, index: number) {
     const step = event.dataTransfer.types.includes(stepType);
-    if (!step && !event.dataTransfer.types.includes(actionType)) return;
+    const slot = event.dataTransfer.types.includes(slotType);
+    if (!step && !slot && !event.dataTransfer.types.includes(actionType)) return;
     event.preventDefault();event.stopPropagation();setDropIndex(null);
     if (readOnly || event.currentTarget.closest("fieldset:disabled")) return;
+    if (slot) {
+      if (!clipboardReady || !runtime || !clipboardRun) {
+        onError(new Error("Save or revert changes before dropping a configured action."));
+        return;
+      }
+      const source = event.dataTransfer.getData(slotType);
+      if (!source) { onError(new Error("Drag source is missing.")); return; }
+      void clipboardRun({command:"child_transfer",context:runtime.context,
+        source_context:source,copy:Boolean(event.ctrlKey || event.metaKey),
+        branch,index,expected:runtime.raw}).then(applied=>{if(applied)setSelected(index)});
+      return;
+    }
     if (step) {
       const source=dragging.current;dragging.current=null;
       try {
@@ -261,18 +300,16 @@ export function Sequence({
           event.preventDefault();
           event.stopPropagation();
           if (readOnly) return;
-          if (trigger) replace(selected, { Actions: [] });
-          else update(entries.filter((_, i) => i !== selected));
-          setSelected(null);
+          remove(selected);
         }
       }}
       onDragOver={(event) => {
         if(!trigger)dragOver(event,entries.length);
-        else if(event.dataTransfer.types.includes(actionType)||event.dataTransfer.types.includes(stepType))event.stopPropagation();
+        else if(event.dataTransfer.types.includes(actionType)||event.dataTransfer.types.includes(stepType)||event.dataTransfer.types.includes(slotType))event.stopPropagation();
       }}
       onDrop={(event) => {
         if(!trigger)drop(event,entries.length);
-        else if(event.dataTransfer.types.includes(actionType)||event.dataTransfer.types.includes(stepType)){
+        else if(event.dataTransfer.types.includes(actionType)||event.dataTransfer.types.includes(stepType)||event.dataTransfer.types.includes(slotType)){
           event.preventDefault();event.stopPropagation();
           if(!readOnly&&!event.currentTarget.closest("fieldset:disabled"))onError(new Error("Drop the action onto a gesture slot."));
         }
@@ -447,11 +484,7 @@ export function Sequence({
                 type="button"
                 aria-label={`Remove action ${index + 1}`}
                 title="Remove"
-                onClick={() => {
-                  if (trigger) replace(index, { Actions: [] });
-                  else update(entries.filter((_, i) => i !== index));
-                  setSelected(null);
-                }}
+                onClick={() => remove(index)}
               >
                 ×
               </button>
@@ -461,7 +494,7 @@ export function Sequence({
         {!trigger && !readOnly && <div className={`sequence-drop-target${entries.length ? " compact" : ""}${dropIndex===entries.length ? " dropping" : ""}`}
           onDragOver={(event)=>dragOver(event,entries.length)} onDrop={(event)=>drop(event,entries.length)}>
           <strong>{entries.length ? "Drop an action to add a step" : "Drag actions here"}</strong>
-          {!entries.length && <span>From the action library on the right, in the order you want them to run.</span>}
+          {!entries.length && <span>Drop a library action or move a saved action from the device. Hold Ctrl to copy.</span>}
         </div>}
       </div>
       {clipboardRun && (
@@ -593,6 +626,12 @@ export function Sequence({
           <div className="section-label">
             {childLabel(selectedEntry, "Selected action")}
           </div>
+          {stack && encoderDisplay && liveChild && run && onCustomizeBackground &&
+            <EncoderAppearanceControls slot={liveChild} disabled={readOnly || !clipboardReady} run={run}
+              onCustomize={() => onCustomizeBackground(liveChild)} />}
+          {onAppearance && <button type="button" disabled={readOnly || !clipboardReady || !liveChild || (liveChild.controller === "Encoder" && !encoderDisplay)}
+            onClick={() => liveChild && onAppearance(liveChild)}>Edit child appearance…</button>}
+          {!clipboardReady && onAppearance && <p className="hint">Save or revert the container before editing child appearance.</p>}
           <fieldset disabled={readOnly} className="sequence-edit-fields">
             {liveChild?.has_inspector && !liveChild.plugin_disabled && run && (
               <button
@@ -625,7 +664,7 @@ export function Sequence({
                 outputs={outputs}
                 onError={onError}
                 onChange={(settings) =>
-                  replace(selected!, { ...selectedEntry, Settings: settings })
+                  replace(selected!, (previous) => ({ ...previous, Settings: settings }))
                 }
               />
             )}
@@ -640,6 +679,8 @@ export function Sequence({
           {isContainer(selectedEntry.UUID) && depth < 8 && (
             <Sequence
               typingStatus={typingStatus}
+              onAppearance={onAppearance}
+              onCustomizeBackground={onCustomizeBackground}
               folderPages={folderPages}
               encoderDisplay={encoderDisplay}
               device={device}
@@ -698,7 +739,11 @@ export function Sequence({
                       const next = { ...selectedEntry };
                       if (enabled)
                         next.MultiActionDelays = { Delay1: 100, Delay2: 100 };
-                      else delete next.MultiActionDelays;
+                      else {
+                        delete next.MultiActionDelays;
+                        for (const label of ["Hold duration (milliseconds)", "Wait after action (milliseconds)"])
+                          setTextDraft(`${childScope(selectedEntry, selected!)}:number:${label}`, undefined);
+                      }
                       replace(selected!, next);
                     }}
                   />

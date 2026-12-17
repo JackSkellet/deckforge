@@ -40,6 +40,38 @@ it("loads a large library without filling the native queue or blocking draft sav
   expect(peak).toBeLessThanOrEqual(5);
 });
 
+it("bounds composer image reads while design saves bypass the image queue", async () => {
+  const jobs: Array<() => void> = [];
+  let active = 0,
+    peak = 0;
+  window.deckforge = {
+    onSnapshot: () => () => {},
+    request: (_method: string, payload: any) => {
+      if (payload.operation === "save") return Promise.resolve("saved");
+      active++;
+      peak = Math.max(peak, active);
+      return new Promise<any>((resolve) =>
+        jobs.push(() => {
+          active--;
+          resolve("image");
+        }),
+      );
+    },
+  };
+  const images = Array.from({ length: 64 }, (_, id) =>
+    request("icon_composer", { operation: "asset", id: String(id) }),
+  );
+  await expect(request("icon_composer", { operation: "save" })).resolves.toBe(
+    "saved",
+  );
+  for (let n = 0; n < 20; n++) {
+    jobs.splice(0).forEach((f) => f());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  await expect(Promise.all(images)).resolves.toHaveLength(64);
+  expect(peak).toBe(4);
+});
+
 it("shares in-flight icons, keeps generations separate and drains after failure", async () => {
   const jobs: Array<{
     resolve: (value: unknown) => void;

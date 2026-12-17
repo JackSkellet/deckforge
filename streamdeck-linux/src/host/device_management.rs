@@ -130,6 +130,7 @@ impl Host {
         }
         removed.swap(self);
         self.clear_device_clipboard(device);
+        self.evict_profile_assets();
 
         // Block both already-queued Added events and all old Tagged events until
         // the registry confirms the old worker is joined. Rediscovery after that
@@ -161,9 +162,15 @@ impl Host {
             .context("State directory missing")?
             .join("forgotten-devices");
         fs::create_dir_all(&directory)?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&directory)
+            .context("Forgotten devices recovery directory must be a real directory")?;
+        handle.set_permissions(fs::Permissions::from_mode(0o700))?;
         let path = directory.join(format!("{}.json", uuid::Uuid::new_v4()));
         // Never replace an earlier recovery copy. Permissions match session.json.
-        use std::os::unix::fs::OpenOptionsExt;
         let mut backup = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -178,6 +185,19 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgotten_device_recovery_rejects_symlink_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(dir.path());
+        let device = host.device.clone();
+        host.connected = false;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("forgotten-devices")).unwrap();
+        assert!(host.forget_device(&device).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(host.device, device);
+    }
 
     #[test]
     fn forget_requires_confirmation_and_disconnect_then_closes_only_its_contexts() {

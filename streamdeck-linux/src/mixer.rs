@@ -340,11 +340,20 @@ pub struct Worker {
     state: Arc<Mutex<Snapshot>>,
     wake: mpsc::SyncSender<()>,
     reports: mpsc::Receiver<()>,
+    meters_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Worker {
+    #[cfg(test)]
     pub fn new(namespace: String, config: Config) -> Result<Self> {
+        Self::new_with_meters(namespace, config, true)
+    }
+    pub fn new_with_meters(
+        namespace: String,
+        config: Config,
+        initial_meters_active: bool,
+    ) -> Result<Self> {
         valid_id(&namespace)?;
         config.validate()?;
         let pending = Arc::new(Mutex::new(Some(Update {
@@ -353,86 +362,120 @@ impl Worker {
             immediate: true,
         })));
         let state = Arc::new(Mutex::new(Snapshot::default()));
+        let meters_active = Arc::new(AtomicBool::new(initial_meters_active));
         let stop = Arc::new(AtomicBool::new(false));
         let (wake, commands) = mpsc::sync_channel(1);
         let (reporter, reports) = mpsc::sync_channel(4);
         let desired = pending.clone();
         let shared = state.clone();
+        let meters = meters_active.clone();
         let stopped = stop.clone();
-        let thread =
-            thread::Builder::new()
-                .name("deckforge-mixer".into())
-                .spawn(move || {
-                    let clock = Instant::now();
-                    let mut timeline = control::Fades::new(Config::default());
-                    let mut engine = backend::Engine::new(namespace);
-                    let mut accepted = Config::default();
-                    let mut submitted = None;
-                    let mut inventory_at = Instant::now();
-                    let mut snapshot = Snapshot::default();
-                    let mut last_report = None;
-                    while !stopped.load(Ordering::Acquire) {
-                        let update = desired.lock().unwrap().take();
-                        let requested = update.is_some();
-                        if let Some(update) = update
-                            && let Err(error) = timeline.submit(
-                                update.config,
-                                update.changes,
-                                update.immediate,
-                                clock.elapsed(),
-                            )
-                        {
-                            snapshot.error = Some(error.to_string());
+        let thread = thread::Builder::new()
+            .name("deckforge-mixer".into())
+            .spawn(move || {
+                let clock = Instant::now();
+                let mut timeline = control::Fades::new(Config::default());
+                let mut engine = backend::Engine::new(namespace);
+                let mut accepted = Config::default();
+                let mut submitted = None;
+                let mut inventory_at = Instant::now();
+                let mut snapshot = Snapshot::default();
+                let mut last_report = None;
+                let mut last_meters_active = meters.load(Ordering::Acquire);
+                while !stopped.load(Ordering::Acquire) {
+                    let meters_on = meters.load(Ordering::Acquire);
+                    let meters_toggled = meters_on != last_meters_active;
+                    last_meters_active = meters_on;
+                    if meters_toggled && !meters_on {
+                        engine.pause_meters(&stopped);
+                    }
+                    let update = desired.lock().unwrap().take();
+                    let requested = update.is_some();
+                    if let Some(update) = update
+                        && let Err(error) = timeline.submit(
+                            update.config,
+                            update.changes,
+                            update.immediate,
+                            clock.elapsed(),
+                        )
+                    {
+                        snapshot.error = Some(error.to_string());
+                    }
+                    let current = timeline.sample(clock.elapsed());
+                    let inventory_interval = if meters_on {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    let due = Instant::now() >= inventory_at || (meters_toggled && meters_on);
+                    if due
+                        || (submitted.as_ref() != Some(&current)
+                            && (snapshot.error.is_none() || requested))
+                    {
+                        snapshot = if !due {
+                            engine.update_controls(&current, meters_on, &stopped)
+                        } else {
+                            None
                         }
-                        let current = timeline.sample(clock.elapsed());
-                        let due = Instant::now() >= inventory_at;
-                        if due
-                            || (submitted.as_ref() != Some(&current)
-                                && (snapshot.error.is_none() || requested))
-                        {
-                            snapshot = if !due {
-                                engine.update_controls(&current, &stopped)
-                            } else {
-                                None
-                            }
-                            .unwrap_or_else(|| {
-                                inventory_at = Instant::now() + Duration::from_millis(500);
-                                engine.update(&current, &stopped)
-                            });
-                            if snapshot.error.is_none() {
-                                accepted = current.clone();
-                            } else {
-                                snapshot.config = accepted.clone();
-                            }
-                            submitted = Some(current);
+                        .unwrap_or_else(|| {
+                            inventory_at = Instant::now() + inventory_interval;
+                            engine.update(&current, meters_on, &stopped)
+                        });
+                        if snapshot.error.is_none() {
+                            accepted = current.clone();
+                        } else {
+                            snapshot.config = accepted.clone();
                         }
-                        snapshot.fading = timeline.active() && snapshot.error.is_none();
-                        snapshot.levels = engine.poll_levels(&stopped);
-                        *shared.lock().unwrap() = snapshot.clone();
-                        // Meter-only changes update the UI's shared snapshot without
-                        // redrawing every physical key or filling the report queue.
-                        let mut report = snapshot.clone();
-                        report.levels = Levels::default();
-                        if last_report.as_ref() != Some(&report) {
-                            let _ = reporter.try_send(());
-                            last_report = Some(report);
-                        }
-                        if let Err(mpsc::RecvTimeoutError::Disconnected) = commands.recv_timeout(
-                            Duration::from_millis(if timeline.target().enabled { 20 } else { 500 }),
-                        ) {
-                            break;
+                        submitted = Some(current);
+                    }
+                    snapshot.fading = timeline.active() && snapshot.error.is_none();
+                    snapshot.levels = if meters_on {
+                        engine.poll_levels(&stopped)
+                    } else {
+                        Levels::default()
+                    };
+                    {
+                        let mut guard = shared.lock().unwrap();
+                        if *guard != snapshot {
+                            *guard = snapshot.clone();
                         }
                     }
-                    engine.shutdown();
-                })?;
+                    // Meter-only changes update the UI's shared snapshot without
+                    // redrawing every physical key or filling the report queue.
+                    let mut report = snapshot.clone();
+                    report.levels = Levels::default();
+                    if last_report.as_ref() != Some(&report) {
+                        let _ = reporter.try_send(());
+                        last_report = Some(report);
+                    }
+                    let sleep = if timeline.active() || (timeline.target().enabled && meters_on) {
+                        Duration::from_millis(20)
+                    } else {
+                        inventory_at
+                            .saturating_duration_since(Instant::now())
+                            .min(inventory_interval)
+                    };
+                    if let Err(mpsc::RecvTimeoutError::Disconnected) = commands.recv_timeout(sleep)
+                    {
+                        break;
+                    }
+                }
+                engine.shutdown();
+            })?;
         Ok(Self {
             pending,
             state,
             wake,
             reports,
+            meters_active,
             stop,
             thread: Some(thread),
         })
+    }
+    pub fn set_meters_active(&self, active: bool) {
+        if self.meters_active.swap(active, Ordering::AcqRel) != active {
+            let _ = self.wake.try_send(());
+        }
     }
     pub fn submit(&self, config: Config) -> Result<()> {
         self.enqueue(config, BTreeMap::new(), true)
@@ -582,16 +625,25 @@ mod tests {
     }
     #[test]
     fn pending_controls_preserve_metadata_ramps_but_clear_overridden_levels() {
-        let (wake, _commands) = mpsc::sync_channel(1);
+        let (wake, commands) = mpsc::sync_channel(1);
         let (_reporter, reports) = mpsc::channel();
         let worker = Worker {
             pending: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(Snapshot::default())),
             wake,
             reports,
+            meters_active: Arc::new(AtomicBool::new(true)),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
         };
+        worker.set_meters_active(true);
+        assert!(commands.try_recv().is_err());
+        worker.set_meters_active(false);
+        assert!(commands.try_recv().is_ok());
+        worker.set_meters_active(false);
+        assert!(commands.try_recv().is_err());
+        worker.set_meters_active(true);
+        assert!(commands.try_recv().is_ok());
         let target = control::Target::Route {
             channel: "music".into(),
             mix: "monitor".into(),

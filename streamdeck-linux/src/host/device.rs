@@ -184,7 +184,6 @@ impl Host {
             Event::Activity => {
                 if !self.saver.active {
                     self.saver.activity = self.multi_clock.elapsed();
-                    self.multi_notify.notify_one();
                 }
                 return Ok(());
             }
@@ -234,10 +233,6 @@ impl Host {
                 firmware,
                 model,
             } => {
-                if model != self.model || serial != self.device {
-                    self.history.clear("Device identity or layout changed");
-                }
-
                 ensure!(
                     self.device_scope(&serial)
                         .is_none_or(|scope| scope == self.scope),
@@ -252,34 +247,71 @@ impl Host {
                 config.validate()?;
                 let changed = self.device != serial || self.model != model;
                 let announce = changed || !self.connected;
+                let mut previous_graph = None;
                 if changed {
+                    self.sync_all_devices();
+                    let mut next = self.library.clone();
+                    // The first real device adopts the offline editor's configuration.
+                    for profile in &mut next.profiles {
+                        if profile.device == self.device {
+                            profile.device = serial.clone();
+                        }
+                    }
+                    if !next.current()?.model.profile_compatible(model) {
+                        next.activate_model(model, &serial)?;
+                    }
+                    let slots = next.visible()?;
+                    previous_graph = Some((
+                        std::mem::replace(&mut self.library, next),
+                        std::mem::replace(&mut self.slots, slots),
+                        std::mem::replace(&mut self.device, serial.clone()),
+                        std::mem::replace(&mut self.model, model),
+                        self.screensavers.clone(),
+                        self.device_controls.clone(),
+                    ));
+                    let old_device = &previous_graph.as_ref().unwrap().2;
                     super::screensaver::adopt_preferences(
                         &mut self.screensavers,
-                        Some(&self.device),
+                        Some(old_device),
                         &serial,
                     );
-                    let generation = self.saver.generation.saturating_add(1);
-                    let locked = self.saver.locked;
-                    self.saver = super::screensaver::Runtime {
-                        generation,
-                        locked,
-                        activity: self.multi_clock.elapsed(),
-                        ..Default::default()
-                    };
-                    if let Some(hardware) = &self.hardware {
-                        let _ = hardware.send(Draw::Screensaver {
-                            generation,
-                            image: None,
-                            wake_on_input: true,
-                        });
-                    }
-                    if self.device.starts_with("offline-streamdeck-plus-")
+                    if old_device.starts_with("offline-streamdeck-plus-")
                         && !self.device_controls.contains_key(&serial)
-                        && let Some(controls) = self.device_controls.remove(&self.device)
+                        && let Some(controls) = self.device_controls.remove(old_device)
                     {
                         self.device_controls.insert(serial.clone(), controls);
                     }
-                    self.controls_observed = device_session::Controls::default();
+                }
+
+                let old_firmware = std::mem::replace(&mut self.firmware, firmware);
+                let old_config = self.device_config.clone();
+                if !self.simulate {
+                    self.device_config = Some(config);
+                }
+                if let Err(error) = self.persist() {
+                    self.firmware = old_firmware;
+                    self.device_config = old_config;
+                    if let Some((library, slots, device, model, screensavers, controls)) =
+                        previous_graph
+                    {
+                        self.library = library;
+                        self.slots = slots;
+                        self.device = device;
+                        self.model = model;
+                        self.screensavers = screensavers;
+                        self.device_controls = controls;
+                    }
+                    return Err(error);
+                }
+
+                if let Some((_, mut old_slots, mut old_device, mut old_model, _, _)) =
+                    previous_graph
+                {
+                    self.history.clear("Device identity or layout changed");
+                    // Balance the old device's holds and SDK contexts after the save.
+                    std::mem::swap(&mut self.device, &mut old_device);
+                    std::mem::swap(&mut self.model, &mut old_model);
+                    std::mem::swap(&mut self.slots, &mut old_slots);
                     if self.connected {
                         self.device_broadcast(
                             json!({"event":"deviceDidDisconnect","device":self.device}),
@@ -292,32 +324,33 @@ impl Host {
                     for slot in self.slots.iter().flat_map(Slot::visible_flatten) {
                         self.emit(slot, "willDisappear", json!({}));
                     }
-                    // The first real device adopts the offline editor's existing configuration.
-                    for profile in &mut self.library.profiles {
-                        if profile.device == self.device {
-                            profile.device = serial.clone();
-                        }
-                    }
-                    self.sync_visible();
-                    self.device = serial;
-                    self.model = model;
+                    self.device = old_device;
+                    self.model = old_model;
+                    self.slots = old_slots;
                     self.dial_pressed = vec![false; model.dial_count() as usize];
                     self.sensor_pressed = vec![false; model.sensor_count() as usize];
-                    if !self.library.current()?.model.profile_compatible(model) {
-                        self.library.activate_model(model, &self.device)?;
-                    }
-                    self.slots = self.library.visible()?;
+                    self.controls_observed = device_session::Controls::default();
                     self.badges.clear();
+                    let generation = self.saver.generation.saturating_add(1);
+                    self.saver = super::screensaver::Runtime {
+                        generation,
+                        locked: self.saver.locked,
+                        activity: self.multi_clock.elapsed(),
+                        ..Default::default()
+                    };
+                    if let Some(hardware) = &self.hardware {
+                        let _ = hardware.send(Draw::Screensaver {
+                            generation,
+                            image: None,
+                            wake_on_input: true,
+                        });
+                    }
                 }
                 self.connected = true;
                 if announce && !self.saver.active {
                     self.saver.activity = self.multi_clock.elapsed();
                 }
                 self.connection_error = None;
-                self.firmware = firmware;
-                if !self.simulate {
-                    self.device_config = Some(config);
-                }
                 if announce {
                     self.device_broadcast(json!({"event":"deviceDidConnect","device":self.device,"deviceInfo":self.device_info()}));
                 }
@@ -333,7 +366,6 @@ impl Host {
                     }
                 }
                 self.render()?;
-                self.persist()?;
                 if announce {
                     self.log(format!(
                         "USB connected: {} | firmware {}",
@@ -352,6 +384,33 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_connected_save_keeps_identity_graph_and_emits_no_lifecycle() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(root.path());
+        let before = serde_json::to_value(&host.library).unwrap();
+        let device = host.device.clone();
+        let firmware = host.firmware.clone();
+        let connected = host.connected;
+        let (sender, mut events) = mpsc::unbounded_channel();
+        host.plugins[0].sender = Some(sender);
+        host.state_path = root.path().join("blocked");
+        fs::create_dir(&host.state_path).unwrap();
+        assert!(
+            host.device_event(Event::Connected {
+                serial: "other-device".into(),
+                firmware: "replacement".into(),
+                model: Model::Mini,
+            })
+            .is_err()
+        );
+        assert_eq!(host.device, device);
+        assert_eq!(host.firmware, firmware);
+        assert_eq!(host.connected, connected);
+        assert_eq!(serde_json::to_value(&host.library).unwrap(), before);
+        assert!(events.try_recv().is_err());
+    }
+
     #[test]
     fn studio_encoders_keep_sdk_metadata_without_loading_or_drawing_lcd_layouts() {
         let root = tempfile::tempdir().unwrap();

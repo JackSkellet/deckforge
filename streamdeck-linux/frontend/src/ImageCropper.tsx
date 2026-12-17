@@ -17,7 +17,7 @@ export function ImageCropper({
   onSaved,
 }: {
   edit: CropEdit;
-  onChange: (edit: CropEdit) => void;
+  onChange: (update: (previous: CropEdit) => CropEdit) => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -28,7 +28,9 @@ export function ImageCropper({
     } | null>(null),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(false),
-    [saving, setSaving] = useState(false);
+    [saving, setSaving] = useState(false),
+    [picking, setPicking] = useState(false),
+    [previewRect, setPreviewRect] = useState<CropRect>();
   const change = useRef(onChange);
   change.current = onChange;
   const alive = useRef(true);
@@ -45,7 +47,9 @@ export function ImageCropper({
     edit.frame,
   ]);
   useEffect(() => {
-    if (!edit.path) return;
+    drag.current = null;
+    setPreviewRect(undefined);
+    if (!edit.path) { setLoading(false); return; }
     let live = true;
     setLoading(true);
     setError("");
@@ -60,11 +64,12 @@ export function ImageCropper({
       .then((value) => {
         if (!live) return;
         setSource({ key, path: edit.path, value });
-        change.current({
-          ...edit,
-          source_hash: value.source_hash,
-          rect: edit.rect ?? fit(value.width, value.height, "cover"),
-        });
+        change.current((previous) =>
+          previous?.context === edit.context && previous.device === edit.device &&
+          previous.path === edit.path && previous.frame === edit.frame
+            ? { ...previous, source_hash: value.source_hash, rect: previous.rect ?? fit(value.width, value.height, "cover") }
+            : previous,
+        );
       })
       .catch((e) => {
         if (live) setError(String(e instanceof Error ? e.message : e));
@@ -78,33 +83,36 @@ export function ImageCropper({
   }, [key]);
   const metadata = source?.path === edit.path ? source?.value : null;
   const image = source?.key === key ? source.value : null,
-    rect = edit.rect;
+    rect = previewRect ?? edit.rect;
   const drag = useRef<{
     id: number;
     x: number;
     y: number;
     rect: CropRect;
+    next?: CropRect;
   } | null>(null);
   function update(next: CropRect) {
-    onChange({ ...edit, rect: next });
+    onChange((previous) => ({ ...previous, rect: next }));
   }
   async function choose() {
+    if (picking || saving) return;
+    setPicking(true);
     try {
       const path = await pick("image");
       if (path && alive.current)
-        onChange({
-          ...edit,
-          path,
-          frame: 0,
-          source_hash: undefined,
-          rect: undefined,
-        });
+        change.current((previous) =>
+          previous?.context === edit.context && previous.device === edit.device
+            ? { ...previous, path, frame: 0, source_hash: undefined, rect: undefined }
+            : previous,
+        );
     } catch (e) {
       if (alive.current) setError(String(e));
+    } finally {
+      if (alive.current) setPicking(false);
     }
   }
   async function save() {
-    if (!image || !rect || saving) return;
+    if (!image || !rect || saving || picking || drag.current) return;
     setSaving(true);
     setError("");
     try {
@@ -133,11 +141,11 @@ export function ImageCropper({
       wide
     >
       <div className="crop-toolbar">
-        <button onClick={() => void choose()} disabled={saving || loading}>
+        <button onClick={() => void choose()} disabled={saving || loading || picking}>
           Choose image…
         </button>
         <button
-          disabled={!image || saving}
+          disabled={!image || saving || picking}
           onClick={() =>
             image && update(fit(image.width, image.height, "width"))
           }
@@ -145,7 +153,7 @@ export function ImageCropper({
           Align to width
         </button>
         <button
-          disabled={!image || saving}
+          disabled={!image || saving || picking}
           onClick={() =>
             image && update(fit(image.width, image.height, "height"))
           }
@@ -153,7 +161,7 @@ export function ImageCropper({
           Align to height
         </button>
         <button
-          disabled={!image || saving}
+          disabled={!image || saving || picking}
           onClick={() =>
             image && update(fit(image.width, image.height, "cover"))
           }
@@ -180,7 +188,7 @@ export function ImageCropper({
         tabIndex={image ? 0 : -1}
         aria-label="Crop preview. Arrow keys move the image; Shift moves ten pixels."
         onPointerDown={(e) => {
-          if (!rect || !image || saving) return;
+          if (!rect || !image || saving || picking || drag.current) return;
           e.preventDefault();
           e.currentTarget.focus();
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -189,26 +197,35 @@ export function ImageCropper({
         onPointerMove={(e) => {
           const d = drag.current;
           if (!d || d.id !== e.pointerId) return;
-          const scale = 320 / e.currentTarget.getBoundingClientRect().width;
-          update(
-            pan(
+          const width = e.currentTarget.getBoundingClientRect().width;
+          if (!width) return;
+          const scale = 320 / width;
+          d.next = pan(
               {
                 ...d.rect,
                 x: d.rect.x + (e.clientX - d.x) * scale,
                 y: d.rect.y + (e.clientY - d.y) * scale,
               },
               edit.snap !== false,
-            ),
           );
+          setPreviewRect(d.next);
         }}
-        onPointerUp={() => {
+        onPointerUp={(event) => {
+          const gesture = drag.current;
+          if (gesture?.id !== event.pointerId) return;
           drag.current = null;
+          if (gesture.next) update(gesture.next);
+          setPreviewRect(undefined);
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(event) => {
+          if (drag.current?.id !== event.pointerId) return;
           drag.current = null;
+          setPreviewRect(undefined);
         }}
-        onLostPointerCapture={() => {
+        onLostPointerCapture={(event) => {
+          if (drag.current?.id !== event.pointerId) return;
           drag.current = null;
+          setPreviewRect(undefined);
         }}
         onKeyDown={(e) => {
           if (!rect || !image || saving) return;
@@ -285,7 +302,7 @@ export function ImageCropper({
             min="40"
             max="4000"
             value={rect ? slider(rect) : 40}
-            disabled={!image || !rect || saving}
+            disabled={!image || !rect || saving || picking}
             onChange={(e) => {
               if (rect && image)
                 update(
@@ -325,7 +342,7 @@ export function ImageCropper({
             type="checkbox"
             checked={edit.snap !== false}
             disabled={saving}
-            onChange={(e) => onChange({ ...edit, snap: e.target.checked })}
+            onChange={(e) => { const snap = e.target.checked; onChange((previous) => ({ ...previous, snap })); }}
           />{" "}
           Snap to edges
         </label>
@@ -338,13 +355,13 @@ export function ImageCropper({
               min="1"
               max={metadata.frames}
               value={edit.frame + 1}
-              disabled={saving || loading}
+              disabled={saving || loading || picking}
               onChange={(e) => {
                 const frame = Math.max(
                   0,
                   Math.min(metadata.frames - 1, Number(e.target.value) - 1),
                 );
-                if (Number.isInteger(frame)) onChange({ ...edit, frame });
+                if (Number.isInteger(frame)) onChange((previous) => ({ ...previous, frame }));
               }}
             />{" "}
             of {metadata.frames}
@@ -354,7 +371,7 @@ export function ImageCropper({
       <div className="row crop-footer">
         <button
           className="primary"
-          disabled={!image || !rect || loading || saving}
+          disabled={!image || !rect || loading || saving || picking || !!previewRect}
           onClick={() => void save()}
         >
           {saving ? "Saving…" : "Set Image"}

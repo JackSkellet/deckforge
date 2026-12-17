@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::ensure;
 use std::collections::HashSet;
-mod nested;
+pub(super) mod nested;
 mod sharing;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -400,6 +400,9 @@ impl Host {
     }
     pub(super) fn live_asset_sources(&self) -> Vec<&Path> {
         let mut paths = Vec::new();
+        if let Some(source) = &self.library.backup_source {
+            paths.push(source.as_path());
+        }
         for profile in &self.library.profiles {
             if let Some(source) = &profile.source {
                 paths.push(source.as_path());
@@ -492,7 +495,7 @@ impl Host {
             return Ok(());
         }
         self.sync_all_devices();
-        if command == "child_paste" {
+        if matches!(command, "child_paste" | "child_transfer") {
             return self.paste_child(request);
         }
         if command == "slot_export" {
@@ -558,8 +561,9 @@ impl Host {
             .find(|p| p.id == source.anchor.profile)
             .map(|p| p.device.clone());
         let target_device = self.device.clone();
+        let slots = next.visible()?;
         let old_library = std::mem::replace(&mut self.library, next);
-        let old_slots = std::mem::replace(&mut self.slots, self.library.visible()?);
+        let old_slots = std::mem::replace(&mut self.slots, slots);
         let previous_mode = std::mem::replace(&mut self.canonical_graph_update, true);
         if let Err(error) = self.persist() {
             self.library = old_library;
@@ -580,12 +584,11 @@ impl Host {
         }
         let mut failure = None;
         for device in devices {
-            if let Err(error) = self.with_device(&device, Host::refresh_page) {
+            if let Err(error) = self.with_device(&device, |host| host.refresh_page_impl(false)) {
                 failure.get_or_insert(error);
             }
         }
         self.canonical_graph_update = previous_mode;
-        self.persist()?;
         if let Some(error) = failure {
             Err(error)
         } else {

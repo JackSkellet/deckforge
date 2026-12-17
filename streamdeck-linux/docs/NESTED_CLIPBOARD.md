@@ -15,6 +15,32 @@ Copy/Paste requires saving or reverting the container's pending edits. Clipboard
 operations themselves publish immediately through the existing transaction.
 The clipboard stays available when switching profiles/devices.
 
+## Configured actions dragged from the device
+
+Drag a saved device action into a container to move it, or hold Ctrl to copy.
+List containers accept a drop between rows or at the end. Trigger/Key Logic
+requires a drop on a specific gesture position. The destination must be saved;
+source and destination drafts are checked before dispatch. Drag start leaves the
+current inspector open so the selected container remains a usable destination.
+Library drops still
+edit the draft and use the existing Save workflow.
+
+Configured drops publish through the same `transfer/nested.rs` transaction as
+paste, retaining settings, unknown fields, artwork, resource bindings and folder
+pages. `child_transfer` captures its source directly without replacing or clearing
+the action clipboard. Move/copy participates in Undo/Redo. Compatibility, stale
+target, ancestor/self-move and read-only checks remain in the host. Failed saves
+retain both the source and destination.
+
+`tests/native_container_drop_interop.py` reproduces rejection on the previous
+installed build and exercises real WebKit drag events on the canvas/container
+controls: Ctrl-copy into Wheel, move into Multi and Dial Stack, Undo/Redo,
+unchanged clipboard, restart and original-byte artwork export after source-file
+deletion. It uses private HOME/XDG/network/Xvfb, an absent session bus and simulated
+devices. These are app-owned DOM gesture tests; physical pointer/Wayland drag
+acceptance remains open. Host tests cover resources, failure rollback and rejected
+targets; frontend tests cover dirty/read-only editors and exact gesture positions.
+
 ## Reference evidence
 
 Read-only analysis of the supplied Windows7.6 AppExecutable,
@@ -104,5 +130,10 @@ child inside a read-only Multi Action Switch nested in Key Logic, copy it into a
 editable profile, compare unchanged source data and verify restart. Native report:
 `target/readonly-children/native/native.json`.
 
-System clipboard interoperability, file-manager drops, general undo and official-app runtime
-acceptance remain open. No full UI-04 completion is claimed.
+The inspected native action clipboard is an internal typed stash, consistent with
+this implementation; no portable OS action MIME contract was established. See
+[the clipboard boundary](ACTION_SHARING.md#editor-clipboard-boundary-16-october-2026).
+Native file-opening/drop routing and session Undo/Redo have separate implemented
+coverage in [file opening](FILE_OPEN.md) and [history](UNDO_REDO.md). Manual
+file-manager gestures and official-app runtime acceptance remain open. No full
+UI-04 completion is claimed.

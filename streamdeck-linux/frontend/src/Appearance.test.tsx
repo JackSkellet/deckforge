@@ -321,3 +321,12 @@ it("uses localized state names with fallback and live markers without changing u
     "My personal title",
   );
 });
+
+it("resets the style separately from title and icon", () => {
+  const onEdit=vi.fn();
+  const custom={...slot,appearance:{...appearance,style_custom:true}};
+  render(<AppearanceEditor {...props(custom,reconcileDraft(undefined,custom))} onEdit={onEdit}/>);
+  fireEvent.click(screen.getByText("Appearance"));
+  fireEvent.click(screen.getByText("Reset title style"));
+  expect(onEdit).toHaveBeenCalledWith(0,{reset_style:true},expect.objectContaining({style_custom:true}));
+});

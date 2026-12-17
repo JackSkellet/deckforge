@@ -349,3 +349,26 @@ it("keeps a stereo leg unique and edits one connection gain without changing ano
     volume: 37,
   });
 });
+
+it("disables gain changes on a legacy source cable without converting the route", () => {
+  render(<Fixture />);
+  connect("USB Mic", "Voice");
+  fireEvent.click(screen.getByRole("button", { name: /USB Mic to Voice/ }));
+  const level = screen.getByRole("slider", { name: "Connection level" });
+  expect(level.matches(":disabled")).toBe(true);
+  expect(screen.getByLabelText("Mute connection").matches(":disabled")).toBe(true);
+  fireEvent.change(level, { target: { value: "51" } });
+  expect(current().channels[0].sources).toEqual(["mic"]);
+  expect(current().connections ?? []).toEqual([]);
+});
+
+it("rejects both self-loop forms and diagnoses legacy routing cycles", () => {
+  const config = configuration();
+  const mix = { kind: "mix", id: "monitor" } as const;
+  expect(connectPorts(config, mix, mix, snapshot())).toBe(config);
+  expect(connectPorts(config, { kind: "recording", id: "monitor" }, mix, snapshot())).toBe(config);
+  const voice = { kind: "channel", id: "voice" } as const;
+  const routed = connectPorts(connectPorts(config, voice, mix, snapshot()),
+    { kind: "recording", id: "monitor" }, voice, snapshot());
+  expect(routingProblems(routed, snapshot())).toContain("Routing contains an audio feedback cycle.");
+});

@@ -44,10 +44,60 @@ impl Host {
             return self.with_device(&device, |host| host.set_resources(slot, payload));
         }
         let paths = resource_paths(payload)?;
-        let mut changed = slot.clone();
-        changed.resources = Some(paths);
+        let previous = self
+            .slot_any(&slot.context)
+            .context("Resource slot missing")?
+            .clone();
+        let plugin = self
+            .actions
+            .iter()
+            .find(|action| action.uuid == previous.uuid)
+            .and_then(|action| {
+                self.plugins
+                    .iter()
+                    .find(|plugin| plugin.id == action.plugin)
+            })
+            .context("Resource owner is not installed")?;
+        let managed = self
+            .state_path
+            .parent()
+            .context("State directory missing")?
+            .canonicalize()?
+            .join("plugin-resources");
+        let managed = managed.canonicalize().ok().filter(|root| root == &managed);
+        let mut authorized = BTreeMap::new();
+        for (key, value) in paths {
+            let path = Path::new(&value);
+            let canonical = path.canonicalize().context("Resolve resource path")?;
+            let previously_bound = previous
+                .resources
+                .as_ref()
+                .and_then(|paths| paths.get(&key))
+                .is_some_and(|bound| Path::new(bound) == canonical && path == canonical);
+            anyhow::ensure!(
+                canonical.is_file()
+                    && (canonical.starts_with(&plugin.root)
+                        || managed
+                            .as_ref()
+                            .is_some_and(|root| canonical.starts_with(root))
+                        || previously_bound),
+                "Resource path is outside its authorized roots or is not a regular file"
+            );
+            authorized.insert(
+                key,
+                canonical
+                    .to_str()
+                    .context("Resource path must be UTF-8")?
+                    .to_owned(),
+            );
+        }
+        let mut changed = previous.clone();
+        changed.resources = Some(authorized);
         self.store_slot(changed.clone());
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            self.store_slot(previous);
+            return Err(error);
+        }
         Ok(changed)
     }
     fn imported_resources(&mut self, slot: &Slot) -> Result<BTreeMap<String, String>> {
@@ -170,22 +220,23 @@ mod tests {
                 sender: Some(pi_tx),
             },
         );
-        host.plugin_message(0,json!({"event":"setResources","context":"test.context","payload":{"audio":"/first.wav"},"id":"not-an-ack"})).unwrap();
+        let first = temp.path().join("first.wav");
+        let second = temp.path().join("second.wav");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        host.plugin_message(0,json!({"event":"setResources","context":"test.context","payload":{"audio":first},"id":"not-an-ack"})).unwrap();
         let event = pi_rx.try_recv().unwrap();
         assert_eq!(event["event"], "didReceiveResources");
-        assert_eq!(event["payload"]["resources"], json!({"audio":"/first.wav"}));
+        assert_eq!(event["payload"]["resources"], json!({"audio":first}));
         assert!(event.get("id").is_none());
         assert!(plugin_rx.try_recv().is_err());
         host.inspector_message(
             "pi",
-            json!({"event":"setResources","context":"pi","payload":{"second":"/second.wav"}}),
+            json!({"event":"setResources","context":"pi","payload":{"second":second}}),
         )
         .unwrap();
         let event = plugin_rx.try_recv().unwrap();
-        assert_eq!(
-            event["payload"]["resources"],
-            json!({"second":"/second.wav"})
-        );
+        assert_eq!(event["payload"]["resources"], json!({"second":second}));
         assert!(event.get("id").is_none());
         assert!(pi_rx.try_recv().is_err());
         host.plugin_message(
@@ -212,12 +263,54 @@ mod tests {
         assert_eq!(host.slots[0].resources.as_ref().unwrap().len(), 1);
     }
     #[test]
+    fn resource_roots_reject_symlink_escape_and_restore_previous_slot_on_save_failure() {
+        let plugin = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(plugin.path());
+        let slot = host.slots[0].clone();
+        let original = plugin.path().join("original");
+        let escaped = outside.path().join("private");
+        let alias = plugin.path().join("alias");
+        fs::write(&original, "original").unwrap();
+        fs::write(&escaped, "private").unwrap();
+        std::os::unix::fs::symlink(&escaped, &alias).unwrap();
+        let original = host
+            .set_resources(&slot, json!({"bound":original}))
+            .unwrap();
+        assert!(
+            host.set_resources(&original, json!({"bound":escaped}))
+                .is_err()
+        );
+        assert!(
+            host.set_resources(&original, json!({"bound":alias}))
+                .is_err()
+        );
+        let resources = plugin.path().join("plugin-resources");
+        fs::create_dir(&resources).unwrap();
+        let managed = resources.join("managed");
+        fs::write(&managed, "managed").unwrap();
+        let managed_slot = host
+            .set_resources(&original, json!({"bound":managed}))
+            .unwrap();
+        let blocked = plugin.path().join("unwritable-session");
+        fs::create_dir(&blocked).unwrap();
+        host.state_path = blocked;
+        assert!(host.set_resources(&managed_slot, json!({})).is_err());
+        assert_eq!(
+            host.slot_any(&slot.context).unwrap().resources,
+            managed_slot.resources
+        );
+    }
+
+    #[test]
     fn invalid_maps_do_not_partially_replace_saved_resources() {
         let temp = tempfile::tempdir().unwrap();
         let mut host = super::super::tests::fixture(temp.path());
         let slot = host.slots[0].clone();
+        let original = temp.path().join("original");
+        fs::write(&original, b"original").unwrap();
         let saved = host
-            .set_resources(&slot, json!({"original":"/not-required-to-exist"}))
+            .set_resources(&slot, json!({"original":original}))
             .unwrap();
         assert!(
             host.set_resources(&saved, json!({"valid":"/a","bad":"relative"}))
@@ -226,10 +319,7 @@ mod tests {
         assert_eq!(host.slots[0].resources, saved.resources);
         let event = host.resources_event(&saved, Some(&json!("request-17")));
         assert_eq!(event["id"], "request-17");
-        assert_eq!(
-            event["payload"]["resources"]["original"],
-            "/not-required-to-exist"
-        );
+        assert_eq!(event["payload"]["resources"]["original"], json!(original));
         assert_eq!(event["payload"]["coordinates"], json!({"column":0,"row":0}));
         let cleared = host.set_resources(&saved, json!({"original":""})).unwrap();
         assert_eq!(cleared.resources, Some(BTreeMap::new()));
@@ -314,8 +404,10 @@ mod archive_tests {
         let temp = tempfile::tempdir().unwrap();
         let mut host = super::super::tests::fixture(temp.path());
         let slot = host.slots[0].clone();
-        host.set_resources(&slot, json!({"file":temp.path().join("missing.wav")}))
-            .unwrap();
+        let source = temp.path().join("missing.wav");
+        fs::write(&source, b"resource contents").unwrap();
+        host.set_resources(&slot, json!({"file":source})).unwrap();
+        fs::remove_file(source).unwrap();
         let output = temp.path().join("existing.streamDeckProfile");
         fs::write(&output, b"keep this archive").unwrap();
         assert!(host.export_profile(&output).is_err());
@@ -332,9 +424,9 @@ mod archive_tests {
         host.select_device("device-b").unwrap();
         host.assign("Keypad", 0, "test.action").unwrap();
         let b = host.slots[0].context.clone();
-        let changed = host
-            .set_resources(&a, json!({"file":temp.path().join("resource.dat")}))
-            .unwrap();
+        let path = temp.path().join("resource.dat");
+        fs::write(&path, b"resource contents").unwrap();
+        let changed = host.set_resources(&a, json!({"file":path})).unwrap();
         assert_eq!(host.device, "device-b");
         assert_eq!(
             host.resources_event(&changed, Some(&json!("req")))["device"],

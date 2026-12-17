@@ -108,3 +108,12 @@ it("does not expose a bridge on identity-provider pages and separates checks fro
   expect(check.fetch).toHaveBeenCalledTimes(1);
   expect(check.messages).toEqual([{ kind: "authenticated", name: "Example" }]);
 });
+
+it("resolves icon products through the same authorized endpoint without executing the returned deep link", async () => {
+  const { messages, fetch } = await probe("install", [
+    { status: 200, data: { user: { name: "Example" } } },
+    { status: 200, data: { direct_link: "https://mp-cdn.elgato.com/icons?signature=PRIVATE", deep_link: "streamdeck://icons/install/30bbf05a-ee28-45cd-b3a6-b072d3d56351" } },
+  ]);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(messages).toEqual([{ kind: "download", name: "Example", url: "https://mp-cdn.elgato.com/icons?signature=PRIVATE" }]);
+});

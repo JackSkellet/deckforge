@@ -1293,6 +1293,7 @@ dependencies = [
  "futures-util",
  "gif",
  "gtk",
+ "harfrust",
  "hidapi",
  "hkdf",
  "image",
@@ -1313,6 +1314,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tokio",
+ "ttf-parser",
  "tungstenite",
  "url",
  "uuid",
@@ -1947,7 +1949,6 @@ checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
 dependencies = [
  "fontconfig-parser",
  "log",
- "memmap2",
  "slotmap",
  "tinyvec",
 ]
@@ -6106,7 +6107,6 @@ checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
 dependencies = [
  "base64 0.23.1",
  "data-url",
- "flate2",
  "fontdb",
  "harfrust",
  "imagesize",

@@ -144,3 +144,32 @@ it("retains errors for recovery and ignores a file-picker result after closing",
   await act(async () => resolve("/late.png"));
   expect(changed).not.toHaveBeenCalled();
 });
+
+it("previews movement locally and commits only the matching pointer release", async () => {
+  const updates = vi.fn();
+  function Harness() {
+    const [edit, setEdit] = useState(initial);
+    return <ImageCropper edit={edit} onChange={(update) => { updates(); setEdit(update); }}
+      onClose={vi.fn()} onSaved={vi.fn()} />;
+  }
+  render(<Harness />);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Set Image" }).matches(":disabled")).toBe(false));
+  updates.mockClear();
+  const canvas = screen.getByRole("img");
+  Object.assign(canvas, { setPointerCapture: vi.fn() });
+  const bounds = vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({ width: 0 } as DOMRect);
+  const pointer = (type: string, pointerId: number, clientX: number) =>
+    fireEvent(canvas, Object.assign(new Event(type, { bubbles: true }), { pointerId, clientX, clientY: 0 }));
+  pointer("pointerdown", 1, 0);
+  pointer("pointermove", 1, 10);
+  pointer("pointerup", 1, 10);
+  expect(updates).not.toHaveBeenCalled();
+  bounds.mockReturnValue({ width: 320 } as DOMRect);
+  pointer("pointerdown", 2, 0);
+  pointer("pointermove", 2, 20);
+  pointer("pointermove", 2, 30);
+  pointer("pointerup", 3, 30);
+  expect(updates).not.toHaveBeenCalled();
+  pointer("pointerup", 2, 30);
+  expect(updates).toHaveBeenCalledOnce();
+});

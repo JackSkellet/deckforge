@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import {
   AudioMixer,
   PeakMeter,
@@ -1057,4 +1058,42 @@ it("shows only the canonical recording input and never substitutes a legacy moni
     within(card).getByText("Enable routing to create this input."),
   ).toBeTruthy();
   expect(within(card).queryByText(legacy.name)).toBeNull();
+});
+
+it("validates names in an inactive view before applying routes", async () => {
+  const user = userEvent.setup();
+  const run = vi.fn(async (_payload: Record<string, unknown>) => true);
+  const initial = inventory();
+  const invalid = structuredClone(initial.config);
+  invalid.mixes[0].name = " ";
+  importFormDrafts({ "audio-mixer": { config: invalid, base: initial.config, dirty: true } });
+  render(<AudioMixer snapshot={initial} run={run} />);
+  await user.click(screen.getByRole("button", { name: "Apply routes" }));
+  expect(await screen.findByText(/Enter a name for every channel and mix/)).toBeTruthy();
+  expect(run.mock.calls.some(([payload]) => payload.command === "mixer_config")).toBe(false);
+});
+
+it("uses host-normalized mixer settings after apply", async () => {
+  const initial = inventory();
+  let accept!: (snapshot: MixerSnapshot) => void;
+  const run = vi.fn(async (payload: Record<string, any>) => {
+    if (payload.command === "mixer_config") {
+      const next = structuredClone(payload.settings) as MixerConfig;
+      next.mixes[0].name = "Canonical";
+      accept({ ...initial, revision: 1, config: next });
+    }
+    return true;
+  });
+  function Harness() {
+    const [snapshot, setSnapshot] = useState(initial);
+    accept = setSnapshot;
+    return <AudioMixer snapshot={snapshot} run={run} />;
+  }
+  render(<Harness />);
+  setupView();
+  fireEvent.change(screen.getByRole("textbox", { name: "Monitor mix name" }), { target: { value: "Local" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply routes" }));
+  await screen.findByText(/Routing settings saved/);
+  expect((screen.getByDisplayValue("Canonical") as HTMLInputElement).value).toBe("Canonical");
+  expect(screen.getByRole("button", { name: "Apply routes" }).matches(":disabled")).toBe(true);
 });

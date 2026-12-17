@@ -11,6 +11,32 @@ assignments, test presses, inspector opening, URL callbacks and Restart are
 unavailable until Enable is selected. Existing assignments can still be edited,
 moved, copied or removed. Other plugins continue running.
 
+## Automatic crash recovery
+
+An enabled plugin whose owned process exits unexpectedly now gets up to three
+automatic restart attempts, delayed by 1, 2 and 4 seconds. The Plugins panel shows
+the pending countdown and keeps Disable and Restart available. After three
+failed attempts, the plugin stays failed with its last error and a log/Restart
+instruction. Sixty seconds of continuously connected operation resets the retry
+budget. A brief connection or a running but disconnected process does not reset it.
+
+Recovery reuses the existing restart path, validates the package again, assigns
+a new process/connection identity and replays visible actions across devices.
+Action and global settings remain at their existing identities. Crash detection
+immediately retires held inputs, affected sequences and inspectors; a late key
+release cannot act on the replacement process. Already-issued external effects
+are not undone or replayed by the host.
+
+Disable, Remove and application shutdown cancel pending recovery. Manual Restart
+or Enable starts a fresh retry budget. Missing packages, invalid manifests and
+unavailable runtimes remain actionable load failures; they are not retried in a
+loop. An automatic attempt that cannot load stops immediately. A process that
+stays alive but fails to register retains its existing 15-second diagnostic;
+a socket-only disconnect permits reconnect without spawning a duplicate process.
+
+These retry delays and reset rules are Deckforge policy. Exact automatic recovery
+timing in Elgato's application has not been established.
+
 ## Cleanup and persistence
 
 The host saves the preference before stopping the plugin. A failed save leaves
@@ -143,3 +169,18 @@ checks the native review/Cancel/Confirm Restore flow and retained editor drafts;
 component tests cover the package chooser flow. Filesystem and host tests cover
 journal orientation, recovery boundaries, private storage, failed saves,
 changed reviews and derived asset recovery before startup rendering.
+
+`tests/plugin_recovery_interop.py` kills only generated, owned Node children in a
+private network/HOME/XDG environment. It verifies recovery and action/global
+settings across two simulated decks, stale registration rejection, retirement of
+held inputs, an unaffected peer PID, Disable cancellation, three delayed retries,
+manual repair and shutdown cancellation. Measured launch gaps were 1.26, 2.501
+and 4.498 seconds, including monitor/startup overhead. Runtime unit tests exercise
+the healthy-minute reset without a wall-clock sleep. The existing
+`tests/plugin_runtime_interop.py` also passes with the new policy. Component tests
+check the retry countdown and available Disable/manual Restart controls.
+
+Receipts: `target/plugin-recovery/proof.json`, `runtime.json` and `install.json`.
+The tested host is installed with a rollback copy; session/private-data bytes and
+modes are unchanged. The user app was not restarted. Full quit/relaunch activates
+the new host. This does not establish live-provider recovery or physical effects.

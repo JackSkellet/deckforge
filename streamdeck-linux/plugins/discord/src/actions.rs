@@ -47,6 +47,10 @@ struct GuildStats {
     authors: BTreeMap<String, Instant>,
     online: Option<u64>,
 }
+struct PendingOpen {
+    guild: String,
+    deadline: Instant,
+}
 #[derive(Default)]
 pub struct ActionEngine {
     slots: BTreeMap<String, Slot>,
@@ -58,6 +62,10 @@ pub struct ActionEngine {
     channel_servers: BTreeMap<String, String>,
     users: BTreeMap<String, Value>,
     speaker: Option<String>,
+    speaking: BTreeSet<String>,
+    last_spoke: BTreeMap<String, u64>,
+    speech_clock: u64,
+    avatars: crate::avatars::Cache,
     errors: BTreeMap<String, String>,
     subscription_errors: BTreeSet<String>,
     held: BTreeMap<String, Held>,
@@ -70,6 +78,7 @@ pub struct ActionEngine {
     message_subscriptions: BTreeSet<String>,
     widget_poll: BTreeMap<String, Instant>,
     pressed_stats: BTreeSet<String>,
+    pending_opens: BTreeMap<String, PendingOpen>,
 }
 impl ActionEngine {
     pub fn new() -> Self {
@@ -109,6 +118,9 @@ impl ActionEngine {
         self.channel_servers.clear();
         self.users.clear();
         self.speaker = None;
+        self.speaking.clear();
+        self.last_spoke.clear();
+        self.avatars.clear();
         self.errors.clear();
         self.subscription_errors.clear();
         self.targets.clear();
@@ -120,6 +132,7 @@ impl ActionEngine {
         self.message_subscriptions.clear();
         self.widget_poll.clear();
         self.pressed_stats.clear();
+        self.pending_opens.clear();
         let mut effects = cleanup;
         effects.extend(self.refresh());
         if connected {
@@ -151,6 +164,7 @@ impl ActionEngine {
             self.errors.remove(context);
             self.subscription_errors.remove(context);
             self.pressed_stats.remove(context);
+            self.pending_opens.remove(context);
             cleanup.extend(self.sync_subscriptions());
             return cleanup;
         }
@@ -165,6 +179,12 @@ impl ActionEngine {
                     .cloned()
                     .or_else(|| previous.map(|s| s.settings.clone()))
                     .unwrap_or(json!({}));
+                if name == "willAppear"
+                    || previous.is_some_and(|old| old.action != action || old.settings != settings)
+                {
+                    self.pressed_stats.remove(context);
+                    self.pending_opens.remove(context);
+                }
                 let encoder = payload["controller"].as_str() == Some("Encoder")
                     || previous.is_some_and(|s| s.encoder);
                 if name == "didReceiveSettings"
@@ -266,6 +286,7 @@ impl ActionEngine {
             changed |= before != stats.authors.len();
         }
         let mut out = if changed { self.refresh() } else { vec![] };
+        out.extend(self.resolve_pending_opens(now));
         let guilds = self.stats_guilds();
         self.widget_poll.retain(|guild, _| guilds.contains(guild));
         for guild in guilds {
@@ -292,50 +313,56 @@ impl ActionEngine {
             })
             .collect()
     }
-    fn sync_subscriptions(&mut self) -> Vec<Effect> {
-        let guilds = self.stats_guilds();
-        let wanted: BTreeSet<String> = if self.connected && self.scopes.contains("messages.read") {
-            self.guild_channels
-                .iter()
-                .filter(|(guild, _)| guilds.contains(*guild))
-                .flat_map(|(_, channels)| {
-                    channels
-                        .iter()
-                        .filter(|(_, kind)| matches!(kind, 0 | 11 | 12))
-                        .map(|(id, _)| id.clone())
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+    fn sync_subscriptions(&self) -> Vec<Effect> {
+        let mut wanted = BTreeMap::new();
+        if self.connected && self.scopes.contains("messages.read") {
+            let mut contexts = BTreeMap::new();
+            for (context, slot) in &self.slots {
+                if slot.action == "com.elgato.discord.serverstats"
+                    && let Some(guild) = slot.settings["server"].as_str()
+                {
+                    contexts.entry(guild).or_insert(context);
+                }
+            }
+            for (guild, context) in contexts {
+                if let Some(channels) = self.guild_channels.get(guild) {
+                    for (id, kind) in channels {
+                        if matches!(kind, 0 | 11 | 12) {
+                            wanted.insert(id, context);
+                        }
+                    }
+                }
+            }
+        }
         let mut out = vec![];
-        for channel in self.message_subscriptions.difference(&wanted) {
-            out.push(Effect::Subscription {
-                event: "MESSAGE_CREATE".into(),
-                args: json!({"channel_id":channel}),
-                context: None,
-                subscribe: false,
-            });
+        for channel in &self.message_subscriptions {
+            if !wanted.contains_key(channel) {
+                out.push(Effect::Subscription {
+                    event: "MESSAGE_CREATE".into(),
+                    args: json!({"channel_id":channel}),
+                    context: None,
+                    subscribe: false,
+                });
+            }
         }
-        for channel in wanted.difference(&self.message_subscriptions) {
-            let context = self.slots.iter().find_map(|(context, slot)| {
-                let guild = slot.settings["server"].as_str()?;
-                (slot.action == "com.elgato.discord.serverstats"
-                    && self
-                        .guild_channels
-                        .get(guild)
-                        .is_some_and(|channels| channels.iter().any(|(id, _)| id == channel)))
-                .then(|| context.clone())
-            });
-            out.push(Effect::Subscription {
-                event: "MESSAGE_CREATE".into(),
-                args: json!({"channel_id":channel}),
-                context,
-                subscribe: true,
-            });
+        for (channel, context) in wanted {
+            if !self.message_subscriptions.contains(channel) {
+                out.push(Effect::Subscription {
+                    event: "MESSAGE_CREATE".into(),
+                    args: json!({"channel_id":channel}),
+                    context: Some(context.clone()),
+                    subscribe: true,
+                });
+            }
         }
-        self.message_subscriptions = wanted;
         out
+    }
+    pub fn message_subscription_queued(&mut self, channel: String, subscribe: bool) {
+        if subscribe {
+            self.message_subscriptions.insert(channel);
+        } else {
+            self.message_subscriptions.remove(&channel);
+        }
     }
     fn notification(&mut self, data: &Value) {
         let Some(channel) = data["channel_id"].as_str().filter(|s| !s.is_empty()) else {
@@ -383,7 +410,37 @@ impl ActionEngine {
             stats.authors.insert(author.into(), now);
         }
     }
+    fn resolve_pending_opens(&mut self, now: Instant) -> Vec<Effect> {
+        let mut out = vec![];
+        self.pending_opens.retain(|context, pending| {
+            let valid = self.connected
+                && self.scopes.contains("messages.read")
+                && now < pending.deadline
+                && self.slots.get(context).is_some_and(|s| {
+                    s.action == "com.elgato.discord.serverstats"
+                        && s.settings["server"].as_str() == Some(&pending.guild)
+                });
+            if !valid {
+                return false;
+            }
+            if let Some(channel) = self
+                .stats
+                .get(&pending.guild)
+                .and_then(|s| s.last_channel.as_ref())
+            {
+                out.push(rpc(
+                    "SELECT_TEXT_CHANNEL",
+                    json!({"channel_id":channel}),
+                    Some(context),
+                ));
+                return false;
+            }
+            true
+        });
+        out
+    }
     fn stats_press(&mut self, context: &str, slot: &Slot) -> Vec<Effect> {
+        self.pending_opens.remove(context);
         if !self.connected {
             return self.fail(context, "Connect and authorize Discord first.");
         }
@@ -433,11 +490,36 @@ impl ActionEngine {
                 }
                 "open" => {
                     stats.messages = 0;
+                    if stats.last_channel.is_none() {
+                        let known = self.guilds.as_array().is_some_and(|guilds| {
+                            guilds.iter().any(|g| {
+                                g["id"].as_str() == Some(guild)
+                                    && g["name"].as_str().is_some_and(|name| !name.is_empty())
+                            })
+                        });
+                        if known {
+                            self.pending_opens.insert(
+                                context.into(),
+                                PendingOpen {
+                                    guild: guild.into(),
+                                    deadline: Instant::now() + Duration::from_secs(30),
+                                },
+                            );
+                        } else {
+                            out.push(host("showAlert", context, json!({})));
+                        }
+                    }
                     stats.last_channel.clone()
                 }
                 _ => return self.fail(context, "Unknown server press operation."),
             }
         };
+        if channel.is_none()
+            && slot.action == "com.elgato.discord.notifications"
+            && string(&slot.settings, "select-press", "open") != "clear"
+        {
+            out.push(host("showAlert", context, json!({})));
+        }
         if let Some(channel) = channel {
             out.push(rpc(
                 "SELECT_TEXT_CHANNEL",
@@ -548,7 +630,7 @@ impl ActionEngine {
                 let channel = s["channel"]
                     .as_str()
                     .ok_or("Choose a channel in this action's settings.")?;
-                if suffix == "channel.text" && channel.is_empty() {
+                if suffix == "channel.text" && matches!(channel, "" | "[leave]") {
                     return Err("Choose a text channel.".into());
                 }
                 cmd = if suffix == "channel.voice" {
@@ -556,7 +638,7 @@ impl ActionEngine {
                 } else {
                     "SELECT_TEXT_CHANNEL"
                 };
-                args["channel_id"] = if channel.is_empty() {
+                args["channel_id"] = if matches!(channel, "" | "[leave]") {
                     Value::Null
                 } else {
                     json!(channel)
@@ -678,6 +760,9 @@ impl ActionEngine {
         let evt = string(event, "evt", "");
         let data = &event["data"];
         if evt == "ERROR" {
+            let code = data["code"]
+                .as_i64()
+                .map_or_else(|| "unknown".into(), |code| code.to_string());
             if cmd.starts_with("SET_") {
                 self.targets.clear();
             }
@@ -715,8 +800,7 @@ impl ActionEngine {
                     .collect();
                 if !contexts.is_empty() {
                     let message = format!(
-                        "Discord rejected SUBSCRIBE (code {}). Review application access and reconnect.",
-                        data["code"]
+                        "Discord rejected SUBSCRIBE (code {code}). Review application access and reconnect."
                     );
                     let mut effects = vec![];
                     for context in contexts {
@@ -731,7 +815,7 @@ impl ActionEngine {
                     self.subscription_errors.insert(context.into());
                 }
                 // Do not print response bodies: third-party errors can contain private data.
-                return self.fail(context, &format!("Discord rejected {cmd} (code {}). Check authorization scopes and action settings.", data["code"]));
+                return self.fail(context, &format!("Discord rejected {cmd} (code {code}). Check authorization scopes and action settings."));
             }
             return vec![];
         }
@@ -741,6 +825,24 @@ impl ActionEngine {
             }) {
                 self.targets.remove(&key);
             }
+        }
+        // Some RPC versions include a channel identity on voice dispatches.
+        // A late event explicitly tagged for the previous channel must not mutate
+        // current participants or speaking indicators.
+        if matches!(
+            evt,
+            "VOICE_STATE_CREATE"
+                | "VOICE_STATE_UPDATE"
+                | "VOICE_STATE_DELETE"
+                | "SPEAKING_START"
+                | "SPEAKING_STOP"
+        ) && data["channel_id"].as_str().is_some_and(|id| {
+            self.selected["id"]
+                .as_str()
+                .or(self.selected["channel_id"].as_str())
+                != Some(id)
+        }) {
+            return vec![];
         }
         let mut extra = vec![];
         match (cmd, evt) {
@@ -819,6 +921,8 @@ impl ActionEngine {
                 self.selected = data.clone();
                 self.users.clear();
                 self.speaker = None;
+                self.speaking.clear();
+                self.last_spoke.clear();
                 if let Some(id) = data["channel_id"].as_str() {
                     extra.push(rpc("GET_CHANNEL", json!({"channel_id":id}), None));
                 }
@@ -848,12 +952,32 @@ impl ActionEngine {
             (_, "VOICE_STATE_DELETE") => {
                 if let Some(id) = data["user"]["id"].as_str() {
                     self.users.remove(id);
+                    self.speaking.remove(id);
+                    self.last_spoke.remove(id);
                     if self.speaker.as_deref() == Some(id) {
                         self.speaker = None;
                     }
                 }
             }
-            (_, "SPEAKING_START") => self.speaker = data["user_id"].as_str().map(str::to_owned),
+            (_, "SPEAKING_START") => {
+                self.speaker = data["user_id"].as_str().map(str::to_owned);
+                // Speaking may arrive before the participant metadata. Keep a
+                // bounded pending indicator and render it when VOICE_STATE arrives.
+                if let Some(id) = data["user_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 64)
+                    && (self.last_spoke.contains_key(id) || self.last_spoke.len() < 4096)
+                {
+                    self.speech_clock = self.speech_clock.saturating_add(1);
+                    self.speaking.insert(id.into());
+                    self.last_spoke.insert(id.into(), self.speech_clock);
+                }
+            }
+            (_, "SPEAKING_STOP") => {
+                if let Some(id) = data["user_id"].as_str() {
+                    self.speaking.remove(id);
+                }
+            }
             _ => {}
         }
         if !cmd.starts_with("GET_")
@@ -862,6 +986,7 @@ impl ActionEngine {
         {
             self.errors.remove(context);
         }
+        extra.extend(self.resolve_pending_opens(Instant::now()));
         extra.extend(self.refresh());
         extra
     }
@@ -869,15 +994,40 @@ impl ActionEngine {
         self.targets.get(key).unwrap_or(fallback)
     }
     fn set_channel(&mut self, data: &Value) {
+        let same = data["id"].as_str().is_some_and(|id| {
+            self.selected["id"]
+                .as_str()
+                .or(self.selected["channel_id"].as_str())
+                == Some(id)
+        });
+        let previous: BTreeSet<_> = self.users.keys().cloned().collect();
         self.selected = data.clone();
         self.users.clear();
-        self.speaker = None;
         if let Some(states) = data["voice_states"].as_array() {
             for state in states {
                 if let Some(id) = state["user"]["id"].as_str() {
                     self.users.insert(id.into(), state.clone());
                 }
             }
+        }
+        if same {
+            // Full channel details may arrive after speaking notifications. Keep
+            // their newer local metadata unless the snapshot removes a known user.
+            self.speaking
+                .retain(|id| !previous.contains(id) || self.users.contains_key(id));
+            self.last_spoke
+                .retain(|id, _| !previous.contains(id) || self.users.contains_key(id));
+            if self
+                .speaker
+                .as_ref()
+                .is_some_and(|id| previous.contains(id) && !self.users.contains_key(id))
+            {
+                self.speaker = None;
+            }
+        } else {
+            self.speaker = None;
+            self.speaking.clear();
+            self.last_spoke.clear();
         }
     }
     fn fail(&mut self, context: &str, error: &str) -> Vec<Effect> {
@@ -888,6 +1038,154 @@ impl ActionEngine {
     }
     fn refresh(&self) -> Vec<Effect> {
         self.slots.keys().flat_map(|c| self.render(c)).collect()
+    }
+    fn voice_selected(&self, slot: &Slot) -> bool {
+        if !self.connected {
+            return false;
+        }
+        let actual = self.selected["id"]
+            .as_str()
+            .or(self.selected["channel_id"].as_str())
+            .filter(|id| !id.is_empty());
+        match slot.settings["channel"].as_str() {
+            Some("" | "[leave]") => actual.is_some(),
+            Some(id) => {
+                actual == Some(id)
+                    && slot.settings["server"]
+                        .as_str()
+                        .zip(self.selected["guild_id"].as_str())
+                        .is_none_or(|(wanted, current)| wanted == current)
+            }
+            None => false,
+        }
+    }
+    fn active_voice(&self, slot: &Slot) -> bool {
+        slot.action == "com.elgato.discord.channel.voice"
+            && slot.settings["icon"] == "dynamic"
+            && self.voice_selected(slot)
+    }
+    fn voice_people(&self) -> Vec<(&str, &Value)> {
+        let mut people: Vec<_> = self
+            .users
+            .iter()
+            .map(|(id, user)| (id.as_str(), user))
+            .collect();
+        people.sort_by_key(|(id, _)| {
+            (
+                std::cmp::Reverse(self.speaking.contains(*id)),
+                std::cmp::Reverse(self.last_spoke.get(*id).copied().unwrap_or(0)),
+                *id,
+            )
+        });
+        people.truncate(3);
+        people
+    }
+    fn server_image(&self, slot: &Slot) -> Option<String> {
+        crate::avatars::guild_key(
+            self.guilds
+                .as_array()?
+                .iter()
+                .find(|g| g["id"].as_str() == slot.settings["server"].as_str())?,
+        )
+    }
+    fn wanted_images(&self) -> BTreeSet<String> {
+        if !self.connected {
+            return BTreeSet::new();
+        }
+        self.slots
+            .values()
+            .filter(|s| {
+                s.action == "com.elgato.discord.channel.voice"
+                    || (s.action == "com.elgato.discord.serverstats"
+                        && self.scopes.contains("messages.read"))
+            })
+            .flat_map(|slot| {
+                if self.active_voice(slot) {
+                    self.voice_people()
+                        .into_iter()
+                        .filter_map(|(_, u)| crate::avatars::user_key(&u["user"]))
+                        .collect::<Vec<_>>()
+                } else {
+                    self.server_image(slot).into_iter().collect()
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(64)
+            .collect()
+    }
+    pub fn image_requests(&self) -> Vec<String> {
+        self.avatars.requests(self.wanted_images())
+    }
+    pub fn image_ready(&mut self, key: String, image: Option<String>) -> Vec<Effect> {
+        if !self.wanted_images().contains(&key) {
+            return vec![];
+        }
+        self.avatars.insert(key, image);
+        self.refresh()
+    }
+    fn stats_artwork(&self, context: &str, slot: &Slot) -> Option<String> {
+        if !self.connected
+            || !self.missing_scopes(context).is_empty()
+            || self.errors.contains_key(context)
+        {
+            return None;
+        }
+        let guild = slot.settings["server"].as_str().filter(|s| !s.is_empty())?;
+        let name = self
+            .guilds
+            .as_array()
+            .and_then(|guilds| guilds.iter().find(|g| g["id"] == guild))
+            .and_then(|g| g["name"].as_str())
+            .or(slot.settings["serverName"].as_str())
+            .unwrap_or("Server");
+        let key = self.server_image(slot);
+        let image = key.as_ref().and_then(|key| self.avatars.image(key));
+        let stats = self.stats.get(guild);
+        let messages = (slot.settings["select-messages"] == "display")
+            .then(|| stats.map_or(0, |s| s.messages));
+        let users = match slot.settings["select-users"].as_str() {
+            Some("active") => Some(("Active", Some(stats.map_or(0, |s| s.authors.len() as u64)))),
+            Some("online") => Some(("Online", stats.and_then(|s| s.online))),
+            _ => None,
+        };
+        Some(crate::graphics::server_stats(name, image, messages, users))
+    }
+    fn voice_artwork(&self, slot: &Slot) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        if self.active_voice(slot) {
+            let people = self.voice_people();
+            let keys: Vec<_> = people
+                .iter()
+                .map(|(_, u)| crate::avatars::user_key(&u["user"]))
+                .collect();
+            let faces: Vec<_> = people
+                .iter()
+                .zip(&keys)
+                .map(|((id, u), key)| {
+                    let vs = &u["voice_state"];
+                    crate::graphics::Portrait {
+                        name: u["nick"]
+                            .as_str()
+                            .or(u["user"]["username"].as_str())
+                            .unwrap_or(id),
+                        image: key.as_ref().and_then(|k| self.avatars.image(k)),
+                        speaking: self.speaking.contains(*id),
+                        muted: [&u["mute"], &vs["mute"], &vs["self_mute"], &vs["suppress"]]
+                            .iter()
+                            .any(|v| v.as_bool() == Some(true)),
+                        deafened: vs["deaf"].as_bool() == Some(true)
+                            || vs["self_deaf"].as_bool() == Some(true),
+                    }
+                })
+                .collect();
+            Some(crate::graphics::voice_activity(&faces, self.users.len()))
+        } else {
+            self.server_image(slot)
+                .and_then(|key| self.avatars.image(&key).map(str::to_owned))
+        }
     }
     fn render(&self, context: &str) -> Vec<Effect> {
         let Some(slot) = self.slots.get(context) else {
@@ -919,13 +1217,7 @@ impl ActionEngine {
             "pushto.talk" | "pushto.mute" => {
                 Some(self.connected && self.held.contains_key(context))
             }
-            "channel.voice" => s["channel"].as_str().filter(|id| !id.is_empty()).map(|id| {
-                self.connected
-                    && self.selected["id"]
-                        .as_str()
-                        .or(self.selected["channel_id"].as_str())
-                        == Some(id)
-            }),
+            "channel.voice" => Some(self.voice_selected(slot)),
             _ => None,
         };
         let users:Vec<Value>=self.users.iter().map(|(id,u)|json!({"id":id,"name":u["nick"].as_str().or(u["user"]["username"].as_str()).unwrap_or(id)})).collect();
@@ -947,6 +1239,20 @@ impl ActionEngine {
             context,
             json!({"state":u8::from(state.unwrap_or(false))}),
         ));
+        if matches!(suffix, "channel.voice" | "serverstats") {
+            let image = if suffix == "channel.voice" {
+                self.voice_artwork(slot)
+            } else {
+                self.stats_artwork(context, slot)
+            };
+            for state in [0, 1] {
+                out.push(host(
+                    "setImage",
+                    context,
+                    json!({"image":image,"target":0,"state":state}),
+                ));
+            }
+        }
         if suffix == "notifications" {
             let title = if !self.connected {
                 "Offline".into()
@@ -959,22 +1265,9 @@ impl ActionEngine {
             };
             out.push(host("setTitle", context, json!({"title":title,"target":0})));
         } else if suffix == "serverstats" {
-            let stats = self.stats.get(string(s, "server", ""));
-            let mut lines = vec![];
-            if string(s, "select-messages", "nothing") == "display" {
-                lines.push(format!("{} messages", stats.map_or(0, |s| s.messages)));
-            }
-            match string(s, "select-users", "nothing") {
-                "active" => lines.push(format!("{} active", stats.map_or(0, |s| s.authors.len()))),
-                "online" => lines.push(
-                    stats
-                        .and_then(|s| s.online)
-                        .map(|n| format!("{n} online"))
-                        .unwrap_or("Online unavailable".into()),
-                ),
-                _ => {}
-            }
-            out.push(host("setTitle",context,json!({"title":if !self.connected {"Offline".into()} else if scope_warning.is_some() {"Authorize".into()} else if self.errors.contains_key(context) {"Unavailable".into()} else {lines.join("\n")},"target":0})));
+            // Counts are rendered into the image so custom user titles cannot
+            // silently replace them. Connection/permission failures stay explicit.
+            out.push(host("setTitle",context,json!({"title":if !self.connected {"Offline"} else if scope_warning.is_some() {"Authorize"} else if self.errors.contains_key(context) {"Unavailable"} else if string(s,"server","").is_empty(){"Choose server"}else{""},"target":0})));
         }
         if !slot.encoder && matches!(suffix, "volumecontrolbutton" | "uservolumecontrolbutton") {
             let style = string(s, "icon", "static");
@@ -1275,6 +1568,21 @@ mod tests {
         assert!(e.subscription_errors.is_empty());
     }
     #[test]
+    fn rpc_errors_display_only_numeric_codes() {
+        for cmd in ["SUBSCRIBE", "SET_VOICE_SETTINGS"] {
+            let mut e = ready("serverstats", json!({"server":"guild"}));
+            for (code, displayed) in [
+                (json!(4006), "4006"),
+                (json!({"private":"secret"}), "unknown"),
+            ] {
+                e.rpc_event(&json!({"cmd":cmd,"evt":"ERROR","_context":"a","data":{"code":code}}));
+                let error = &e.errors["a"];
+                assert!(error.contains(&format!("{cmd} (code {displayed})")));
+                assert!(!error.contains("secret"));
+            }
+        }
+    }
+    #[test]
     fn subscription_denial_marks_every_affected_action() {
         let mut e = ready("serverstats", json!({"server":"guild"}));
         e.host_event(&json!({"event":"willAppear","context":"b","action":"com.elgato.discord.serverstats","payload":{"settings":{"server":"guild"}}}));
@@ -1535,6 +1843,19 @@ mod tests {
         assert_eq!(e.slots["a"].settings["future"], json!({"x":true}));
     }
     #[test]
+    fn imported_leave_sentinel_disconnects_instead_of_becoming_a_channel_id() {
+        let mut e = ready(
+            "channel.voice",
+            json!({"server":"100","channel":"[leave]","icon":"dynamic"}),
+        );
+        e.rpc_event(&json!({"cmd":"GET_SELECTED_VOICE_CHANNEL","data":{"id":"200","guild_id":"100","voice_states":[]}}));
+        assert_eq!(
+            args(&mut e, "keyDown", json!({})),
+            json!({"channel_id":null})
+        );
+        assert_eq!(icon_state(&e.render("a"), "a"), Some(1));
+    }
+    #[test]
     fn recent_speaker_cleared_on_channel_change() {
         let mut e = ready("uservolumecontroldial", json!({}));
         e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"42"}}));
@@ -1706,6 +2027,109 @@ mod tests {
         assert!(format!("{:?}", click(&mut e)).contains("rpc.notifications.read"));
     }
     #[test]
+    fn empty_notification_navigation_alerts_without_fabricating_a_channel() {
+        for mode in ["open", "cycle-old", "cycle-recent"] {
+            let mut e = notices(mode);
+            e.notifications.clear();
+            e.latest_notification = None;
+            let out = click(&mut e);
+            assert!(commands(out.clone()).is_empty());
+            assert!(out.iter().any(
+                |effect| matches!(effect, Effect::Host(message) if message["event"] == "showAlert")
+            ));
+            assert!(
+                !e.errors.contains_key("a"),
+                "An empty queue is not a broken connection"
+            );
+        }
+    }
+    #[test]
+    fn server_open_waits_for_first_known_channel_and_navigates_once() {
+        let mut e = ready(
+            "serverstats",
+            json!({"server":"guild", "select-press":"open"}),
+        );
+        e.rpc_event(
+            &json!({"cmd":"GET_GUILDS","data":{"guilds":[{"id":"guild","name":"Fixture guild"}]}}),
+        );
+        channel_list(&mut e);
+        assert!(commands(click(&mut e)).is_empty());
+        let message = json!({"evt":"MESSAGE_CREATE","data":{"channel_id":"text","message":{"author":{"id":"fixture-user"}}}});
+        assert_eq!(
+            commands(e.rpc_event(&message)),
+            vec![("SELECT_TEXT_CHANNEL".into(), json!({"channel_id":"text"}))]
+        );
+        assert!(commands(e.rpc_event(&message)).is_empty());
+    }
+    #[test]
+    fn delayed_server_navigation_expires_and_cancels_with_its_owner() {
+        let create = || {
+            let mut e = ready(
+                "serverstats",
+                json!({"server":"guild","select-press":"open"}),
+            );
+            e.guilds = json!([{"id":"guild","name":"Fixture guild"}]);
+            channel_list(&mut e);
+            click(&mut e);
+            e
+        };
+        let message = json!({"evt":"MESSAGE_CREATE","data":{"channel_id":"text","message":{"author":{"id":"user"}}}});
+        let mut e = create();
+        let deadline = e.pending_opens["a"].deadline;
+        assert!(
+            e.resolve_pending_opens(deadline - Duration::from_nanos(1))
+                .is_empty()
+        );
+        assert_eq!(e.pending_opens.len(), 1);
+        assert!(e.resolve_pending_opens(deadline).is_empty());
+        assert!(e.pending_opens.is_empty());
+        assert!(commands(e.rpc_event(&message)).is_empty());
+        for event in [
+            json!({"event":"willDisappear","context":"a"}),
+            json!({"event":"didReceiveSettings","context":"a","action":"com.elgato.discord.serverstats","payload":{"settings":{"server":"other","select-press":"open"}}}),
+            json!({"event":"didReceiveSettings","context":"a","action":"com.elgato.discord.serverstats","payload":{"settings":{"server":"guild","select-press":"nothing"}}}),
+        ] {
+            let mut e = create();
+            e.host_event(&event);
+            assert!(e.pending_opens.is_empty());
+            assert!(commands(e.rpc_event(&message)).is_empty());
+        }
+        let mut e = create();
+        e.connection(false);
+        assert!(e.pending_opens.is_empty());
+        let mut e = create();
+        e.rpc_event(&json!({"cmd":"AUTHENTICATE","data":{"scopes":["rpc"]}}));
+        assert!(e.pending_opens.is_empty());
+        assert!(commands(e.rpc_event(&message)).is_empty());
+    }
+    #[test]
+    fn changing_notification_settings_during_press_cancels_the_old_release() {
+        let mut e = notices("open");
+        e.host_event(&json!({"event":"keyDown","context":"a"}));
+        e.host_event(&json!({"event":"didReceiveSettings","context":"a","action":"com.elgato.discord.notifications","payload":{"settings":{"select-press":"clear"}}}));
+        assert!(
+            e.host_event(&json!({"event":"keyUp","context":"a"}))
+                .is_empty()
+        );
+        assert_eq!(e.notifications.len(), 3);
+        click(&mut e);
+        assert!(e.notifications.is_empty());
+    }
+    #[test]
+    fn unknown_server_alerts_instead_of_waiting_for_unrelated_activity() {
+        let mut e = ready(
+            "serverstats",
+            json!({"server":"unknown","select-press":"open"}),
+        );
+        let effects = click(&mut e);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Host(v) if v["event"]=="showAlert"))
+        );
+        assert!(e.pending_opens.is_empty());
+    }
+    #[test]
     fn notifications_are_bounded_and_not_message_history() {
         let mut e = notices("clear");
         for i in 0..1100 {
@@ -1737,6 +2161,25 @@ mod tests {
                 .count(),
             3
         );
+        let unsent = channel_list(&mut e);
+        assert_eq!(
+            unsent
+                .iter()
+                .filter(|e| matches!(e, Effect::Subscription { .. }))
+                .count(),
+            3
+        );
+        for effect in out {
+            if let Effect::Subscription {
+                args, subscribe, ..
+            } = effect
+            {
+                e.message_subscription_queued(
+                    args["channel_id"].as_str().unwrap().into(),
+                    subscribe,
+                );
+            }
+        }
         assert!(
             channel_list(&mut e)
                 .iter()
@@ -1806,11 +2249,15 @@ mod tests {
         );
         assert!(e.tick_at(now + Duration::from_secs(299)).is_empty());
         assert_eq!(e.tick_at(now + Duration::from_secs(300)).len(), 1);
-        assert!(format!("{:?}", e.render("a")).contains("Online unavailable"));
+        assert!(
+            stats_svg(&e).contains("Online unavailable") && stats_svg(&e).contains(">?</text>")
+        );
         e.rpc_event(
             &json!({"cmd":"DECKFORGE_GUILD_WIDGET","data":{"guild_id":"guild","presence_count":0}}),
         );
-        assert!(format!("{:?}", e.render("a")).contains("0 online"));
+        assert!(
+            stats_svg(&e).contains("Online: 0</title>") && !stats_svg(&e).contains(">?</text>")
+        );
         e.rpc_event(&json!({"cmd":"DECKFORGE_GUILD_WIDGET","data":{"guild_id":"guild","presence_count":null}}));
         assert!(e.stats["guild"].online.is_none());
     }
@@ -1832,5 +2279,321 @@ mod tests {
         assert!(commands(out.clone()).is_empty());
         assert!(format!("{out:?}").contains("showOk"));
         assert_eq!(e.stats["guild"].messages, 0);
+    }
+    #[test]
+    fn server_statistics_requests_its_image_and_renders_selected_counts() {
+        let mut e = ready(
+            "serverstats",
+            json!({"server":"100","serverName":"Saved server","select-messages":"display","select-users":"online"}),
+        );
+        e.rpc_event(&json!({"cmd":"GET_GUILDS","data":{"guilds":[{"id":"100","name":"Fixture guild","icon":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}));
+        assert_eq!(
+            e.image_requests(),
+            ["icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"]
+        );
+        let image = e.render("a").into_iter().find_map(|effect| match effect {
+            Effect::Host(value) if value["event"] == "setImage" => {
+                value["payload"]["image"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        });
+        assert!(
+            image.is_some(),
+            "Statistics need image-backed badges rather than only a title"
+        );
+    }
+    #[test]
+    fn statistics_badges_obey_modes_and_do_not_reuse_another_servers_artwork() {
+        let mut e = ready(
+            "serverstats",
+            json!({"server":"100","select-messages":"display","select-users":"active"}),
+        );
+        e.guilds = json!([{"id":"100","name":"First","icon":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"id":"200","name":"Second","icon":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]);
+        let stats = e.stats.entry("100".into()).or_default();
+        stats.messages = 12;
+        stats.authors.insert("member".into(), Instant::now());
+        e.image_ready(
+            "icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".into(),
+            Some("data:image/png;base64,FIRST".into()),
+        );
+        let svg = stats_svg(&e);
+        assert!(
+            svg.contains("Messages: 12</title>")
+                && svg.contains("Active: 1</title>")
+                && svg.contains("base64,FIRST")
+        );
+        e.slots.get_mut("a").unwrap().settings["select-users"] = json!("nothing");
+        assert!(!stats_svg(&e).contains("Active"));
+        e.slots.get_mut("a").unwrap().settings["select-messages"] = json!("nothing");
+        assert!(!stats_svg(&e).contains("Messages"));
+        assert!(stats_svg(&e).contains(">First</text>"));
+        e.host_event(&json!({"event":"didReceiveSettings","context":"a","action":"com.elgato.discord.serverstats","payload":{"settings":{"server":"200","select-messages":"display","select-users":"online"}}}));
+        assert_eq!(
+            e.image_requests(),
+            ["icons/200/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"]
+        );
+        assert!(!stats_svg(&e).contains("base64,FIRST"));
+        assert!(
+            e.image_ready(
+                "icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".into(),
+                Some("old".into())
+            )
+            .is_empty()
+        );
+        e.scopes.clear();
+        assert!(e.stats_artwork("a", &e.slots["a"]).is_none());
+        assert!(e.image_requests().is_empty());
+    }
+    fn stats_svg(e: &ActionEngine) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let uri = e.stats_artwork("a", &e.slots["a"]).unwrap();
+        String::from_utf8(
+            STANDARD
+                .decode(uri.strip_prefix("data:image/svg+xml;base64,").unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn avatar_user(id: &str, hash: &str) -> Value {
+        json!({"user":{"id":id,"username":format!("User {id}"),"avatar":hash},"voice_state":{"self_mute":false,"self_deaf":false},"mute":false})
+    }
+    fn voice_fixture() -> ActionEngine {
+        let mut e = ready(
+            "channel.voice",
+            json!({"server":"100","channel":"200","icon":"dynamic"}),
+        );
+        e.rpc_event(&json!({"cmd":"GET_GUILDS","data":{"guilds":[{"id":"100","name":"Fixture server","icon_url":"https://cdn.discordapp.com/icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"}]}}));
+        let people: Vec<_> = [
+            ("1", "11111111111111111111111111111111"),
+            ("2", "22222222222222222222222222222222"),
+            ("3", "33333333333333333333333333333333"),
+            ("4", "44444444444444444444444444444444"),
+        ]
+        .into_iter()
+        .map(|(id, hash)| avatar_user(id, hash))
+        .collect();
+        e.rpc_event(&json!({"cmd":"GET_SELECTED_VOICE_CHANNEL","data":{"id":"200","guild_id":"100","voice_states":people}}));
+        e
+    }
+    fn voice_svg(e: &ActionEngine) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let uri = e.voice_artwork(&e.slots["a"]).unwrap();
+        String::from_utf8(
+            STANDARD
+                .decode(uri.strip_prefix("data:image/svg+xml;base64,").unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn voice_avatars_prioritize_speaking_then_recency_and_reset_to_server() {
+        let mut e = voice_fixture();
+        assert_eq!(
+            e.voice_people()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            ["1", "2", "3"]
+        );
+        e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"4"}}));
+        assert_eq!(e.voice_people()[0].0, "4");
+        assert!(voice_svg(&e).contains("#8ae0c7"));
+        e.rpc_event(&json!({"evt":"SPEAKING_STOP","data":{"user_id":"4"}}));
+        assert_eq!(e.voice_people()[0].0, "4");
+        assert!(!voice_svg(&e).contains("#8ae0c7"));
+        e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"2"}}));
+        assert_eq!(e.voice_people()[0].0, "2");
+        assert_eq!(e.image_requests().len(), 3);
+        let key = e.image_requests()[0].clone();
+        e.image_ready(key, Some("data:image/png;base64,ZmFrZQ==".into()));
+        assert!(voice_svg(&e).contains("data:image/png;base64,ZmFrZQ=="));
+        e.rpc_event(
+            &json!({"evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"300","guild_id":"100"}}),
+        );
+        assert!(e.users.is_empty() && e.speaking.is_empty());
+        assert_eq!(
+            e.image_requests(),
+            ["icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"]
+        );
+        assert!(e.voice_artwork(&e.slots["a"]).is_none());
+        assert!(
+            e.image_ready(
+                "avatars/1/11111111111111111111111111111111.png".into(),
+                Some("old-image".into())
+            )
+            .is_empty()
+        );
+    }
+    #[test]
+    fn voice_flags_layout_count_static_and_disconnect_are_explicit() {
+        let mut e = voice_fixture();
+        e.rpc_event(&json!({"evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"1"},"voice_state":{"self_mute":true}}}));
+        e.rpc_event(&json!({"evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"2"},"voice_state":{"self_deaf":true}}}));
+        let svg = voice_svg(&e);
+        assert!(
+            svg.contains(">M</text>") && svg.contains(">D</text>") && svg.contains(">4</text>")
+        );
+        assert!(svg.contains(r#"r="33""#));
+        e.slots.get_mut("a").unwrap().settings["icon"] = json!("static");
+        assert_eq!(
+            e.image_requests(),
+            ["icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"]
+        );
+        e.image_ready(e.image_requests()[0].clone(), Some("server-image".into()));
+        assert_eq!(
+            e.voice_artwork(&e.slots["a"]).as_deref(),
+            Some("server-image")
+        );
+        e.connection(false);
+        assert!(e.image_requests().is_empty());
+        assert!(
+            e.render("a")
+                .iter()
+                .filter_map(|e| if let Effect::Host(v) = e {
+                    Some(v)
+                } else {
+                    None
+                })
+                .filter(|v| v["event"] == "setImage")
+                .all(|v| v["payload"]["image"].is_null())
+        );
+    }
+    #[test]
+    fn speaking_before_metadata_is_retained_without_fetching_unknown_users() {
+        let mut e = voice_fixture();
+        e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"5"}}));
+        assert!(e.speaking.contains("5"));
+        assert!(!e.voice_people().iter().any(|(id, _)| *id == "5"));
+        e.rpc_event(&json!({"evt":"VOICE_STATE_CREATE","data":avatar_user("5","55555555555555555555555555555555")}));
+        assert_eq!(e.voice_people()[0].0, "5");
+        assert!(voice_svg(&e).contains("#8ae0c7"));
+        e.rpc_event(&json!({"evt":"VOICE_STATE_DELETE","data":{"user":{"id":"5"}}}));
+        assert!(!e.speaking.contains("5") && !e.last_spoke.contains_key("5"));
+    }
+    #[test]
+    fn same_channel_details_preserve_speaking_but_remove_departed_members() {
+        let mut e = voice_fixture();
+        e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"4"}}));
+        let people: Vec<_> = e.users.values().cloned().collect();
+        e.rpc_event(&json!({"cmd":"GET_CHANNEL","data":{"id":"200","guild_id":"100","voice_states":people}}));
+        assert!(e.speaking.contains("4"));
+        assert_eq!(e.voice_people()[0].0, "4");
+        e.rpc_event(
+            &json!({"cmd":"GET_CHANNEL","data":{"id":"200","guild_id":"100","voice_states":[]}}),
+        );
+        assert!(e.speaking.is_empty() && e.last_spoke.is_empty());
+    }
+    #[test]
+    fn stale_channel_dispatches_and_details_cannot_restore_old_participants() {
+        let mut e = voice_fixture();
+        e.rpc_event(
+            &json!({"evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"300","guild_id":"100"}}),
+        );
+        for event in [
+            json!({"cmd":"GET_CHANNEL","data":{"id":"200","voice_states":[avatar_user("1","11111111111111111111111111111111")]}}),
+            json!({"evt":"VOICE_STATE_CREATE","data":{"channel_id":"200","user":{"id":"1"}}}),
+            json!({"evt":"SPEAKING_START","data":{"channel_id":"200","user_id":"1"}}),
+        ] {
+            e.rpc_event(&event);
+        }
+        assert!(e.users.is_empty() && e.speaking.is_empty());
+        assert_eq!(e.selected["channel_id"], "300");
+    }
+    #[test]
+    #[ignore = "Writes generated SDK artwork for tests/discord_avatar_render.py"]
+    fn avatar_render_fixture() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let path = std::env::var("DECKFORGE_AVATAR_FRAMES").expect("Output path required");
+        let mut e = voice_fixture();
+        let users = e.users.clone();
+        let png = |color| {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                96,
+                96,
+                image::Rgba(color),
+            ))
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(data.into_inner())
+            )
+        };
+        for (id, color) in [
+            ("1", [220, 50, 50, 255]),
+            ("2", [40, 190, 80, 255]),
+            ("3", [40, 80, 220, 255]),
+            ("4", [240, 160, 30, 255]),
+        ] {
+            e.avatars.insert(
+                crate::avatars::user_key(&users[id]["user"]).unwrap(),
+                Some(png(color)),
+            );
+        }
+        e.avatars.insert(
+            "icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".into(),
+            Some(png([40, 190, 80, 255])),
+        );
+        let frame = |name: &str, e: &ActionEngine| json!({"name":name,"image":e.voice_artwork(&e.slots["a"])});
+        let mut frames = Vec::new();
+        e.users.retain(|id, _| id == "1");
+        frames.push(frame("one", &e));
+        e.users.insert("2".into(), users["2"].clone());
+        frames.push(frame("two", &e));
+        e.users.insert("3".into(), users["3"].clone());
+        frames.push(frame("three", &e));
+        e.users.insert("4".into(), users["4"].clone());
+        frames.push(frame("four", &e));
+        e.rpc_event(&json!({"evt":"SPEAKING_START","data":{"user_id":"4"}}));
+        frames.push(frame("speaking", &e));
+        e.rpc_event(&json!({"evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"4"},"voice_state":{"self_mute":true}}}));
+        frames.push(frame("muted", &e));
+        e.rpc_event(&json!({"evt":"VOICE_STATE_UPDATE","data":{"user":{"id":"4"},"voice_state":{"self_deaf":true}}}));
+        frames.push(frame("deafened", &e));
+        e.slots.get_mut("a").unwrap().settings["icon"] = json!("static");
+        frames.push(frame("static", &e));
+        e.slots.get_mut("a").unwrap().settings["icon"] = json!("dynamic");
+        e.rpc_event(
+            &json!({"evt":"VOICE_CHANNEL_SELECT","data":{"channel_id":"300","guild_id":"100"}}),
+        );
+        frames.push(frame("other-channel", &e));
+        e.slots.get_mut("a").unwrap().settings["channel"] = json!("[leave]");
+        frames.push(frame("empty-channel", &e));
+        e.connection(false);
+        frames.push(frame("offline", &e));
+        let mut stats = ready(
+            "serverstats",
+            json!({"server":"100","serverName":"Fixture guild","select-messages":"display","select-users":"active"}),
+        );
+        stats.guilds =
+            json!([{"id":"100","name":"Fixture guild","icon":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]);
+        stats.avatars.insert(
+            "icons/100/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".into(),
+            Some(png([40, 190, 80, 255])),
+        );
+        let counters = stats.stats.entry("100".into()).or_default();
+        counters.messages = 12;
+        for name in ["one", "two", "three"] {
+            counters.authors.insert(name.into(), Instant::now());
+        }
+        let frame = |name: &str, e: &ActionEngine| json!({"name":name,"image":e.stats_artwork("a",&e.slots["a"])});
+        frames.push(frame("server-both", &stats));
+        stats.slots.get_mut("a").unwrap().settings["select-users"] = json!("online");
+        frames.push(frame("server-online-unknown", &stats));
+        stats.stats.get_mut("100").unwrap().online = Some(0);
+        frames.push(frame("server-online-zero", &stats));
+        stats.slots.get_mut("a").unwrap().settings["select-users"] = json!("nothing");
+        frames.push(frame("server-messages-only", &stats));
+        stats.slots.get_mut("a").unwrap().settings["select-messages"] = json!("nothing");
+        stats.slots.get_mut("a").unwrap().settings["select-users"] = json!("active");
+        frames.push(frame("server-users-only", &stats));
+        stats.slots.get_mut("a").unwrap().settings["select-users"] = json!("nothing");
+        frames.push(frame("server-none", &stats));
+        stats.avatars.clear();
+        frames.push(frame("server-placeholder", &stats));
+        stats.connection(false);
+        frames.push(frame("server-offline", &stats));
+        std::fs::write(path, serde_json::to_vec_pretty(&frames).unwrap()).unwrap();
     }
 }

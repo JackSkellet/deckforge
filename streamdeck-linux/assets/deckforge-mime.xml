@@ -24,4 +24,10 @@
     <glob pattern="*.streamDeckIconPack" weight="80"/>
     <icon name="deckforge"/>
   </mime-type>
+  <mime-type type="application/x-streamdeck-backup">
+    <comment>Stream Deck profiles backup</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.streamDeckProfilesBackup" weight="80"/>
+    <icon name="deckforge"/>
+  </mime-type>
 </mime-info>

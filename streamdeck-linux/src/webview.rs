@@ -17,6 +17,40 @@ use tao::{
 use url::Url;
 use wry::{PageLoadEvent, WebViewBuilder};
 
+pub(crate) const MAX_REGISTRATION_CONFIG: usize = 4 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RegistrationConfig {
+    pub uuid: String,
+    pub info: String,
+    pub action_info: Option<String>,
+}
+
+pub(crate) fn read_registration_config(input: impl std::io::Read) -> Result<RegistrationConfig> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_REGISTRATION_CONFIG as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_REGISTRATION_CONFIG,
+        "Webview config exceeds its size limit"
+    );
+    serde_json::from_slice(&bytes).context("Invalid webview registration config")
+}
+
+pub(crate) fn navigation_allowed(uri: &str, origin: &str) -> bool {
+    Url::parse(uri).is_ok_and(|url| {
+        let blank = url.scheme() == "about"
+            && matches!(url.path(), "blank" | "srcdoc")
+            && url.query().is_none();
+        blank
+            || matches!(url.scheme(), "https" | "http")
+            || (url.scheme() == crate::webview_assets::SCHEME
+                && &url[..url::Position::BeforePath] == origin)
+    })
+}
+
 pub struct WebviewOptions {
     /// The host must first check that this is under the authorized plugin root.
     pub path: PathBuf,
@@ -53,7 +87,7 @@ pub fn run(options: WebviewOptions) -> Result<()> {
     // Check again inside the document on every readiness probe. A navigation
     // between a load notification and evaluation must not receive SDK identity.
     let script = format!(
-        "(() => {{ const page = new URL(location.href); page.hash = ''; if (page.href !== {}) return {{ok:false,error:'Plugin navigated before registration'}}; return {script}; }})()",
+        "(() => {{ if (location.protocol + '//' + location.host + location.pathname + location.search !== {}) return {{ok:false,error:'Plugin navigated before registration'}}; return {script}; }})()",
         serde_json::to_string(url.as_str())?
     );
     let mut event_loop = EventLoopBuilder::<BrowserEvent>::with_user_event().build();
@@ -74,7 +108,12 @@ pub fn run(options: WebviewOptions) -> Result<()> {
 
     let load_proxy = event_loop.create_proxy();
     let expected_url = url.clone();
+    let popup_origin = url[..url::Position::BeforePath].to_owned();
+    let navigation_origin = popup_origin.clone();
     let builder = WebViewBuilder::new()
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_navigation_handler(move |uri| navigation_allowed(&uri, &navigation_origin))
         .with_initialization_script_for_main_only(
             if options.visible {
                 crate::webview_files::script(&url[..url::Position::BeforePath])
@@ -88,9 +127,24 @@ pub fn run(options: WebviewOptions) -> Result<()> {
         })
         .with_background_color((19, 23, 29, 255))
         .with_focused(options.visible)
-        // Wry creates related native browser windows, preserving window.opener.
-        // The bundled tutorial uses this for its local actions/*.html pages.
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
+        // Related views preserve opener relationships and each popup's lifetime.
+        // Visible popup controls use the same origin-scoped native file picker.
+        .with_new_window_req_handler(move |uri, features| {
+            if !uri.is_empty() && !navigation_allowed(&uri, &popup_origin) {
+                return wry::NewWindowResponse::Deny;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                crate::webview_files::create_popup(&features.opener.webview, popup_origin.clone())
+                    .map(|webview| wry::NewWindowResponse::Create { webview })
+                    .unwrap_or(wry::NewWindowResponse::Deny)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (&features, &popup_origin);
+                wry::NewWindowResponse::Allow
+            }
+        })
         .with_on_page_load_handler(move |event, loaded_url| {
             // Never pass the registration identity to a subsequently navigated page.
             if matches!(event, PageLoadEvent::Finished) && same_document(&expected_url, &loaded_url)
@@ -158,6 +212,11 @@ pub fn run(options: WebviewOptions) -> Result<()> {
                 // A document can emit multiple load notifications. Register once.
                 invoked = true;
                 registration_deadline = Some(Instant::now() + Duration::from_secs(10));
+                if !webview.url().is_ok_and(|uri| same_document(&url, &uri)) {
+                    failure = Some("Plugin navigated before registration".into());
+                    *flow = ControlFlow::Exit;
+                    return;
+                }
                 let proxy = result_proxy.clone();
                 if let Err(error) = webview.evaluate_script_with_callback(&script, move |result| {
                     let _ = proxy.send_event(BrowserEvent::RegistrationResult(result));
@@ -183,6 +242,11 @@ pub fn run(options: WebviewOptions) -> Result<()> {
             }
             Event::MainEventsCleared if retry_at.is_some_and(|at| Instant::now() >= at) => {
                 retry_at = None;
+                if !webview.url().is_ok_and(|uri| same_document(&url, &uri)) {
+                    failure = Some("Plugin navigated before registration".into());
+                    *flow = ControlFlow::Exit;
+                    return;
+                }
                 let proxy = result_proxy.clone();
                 if let Err(error) = webview.evaluate_script_with_callback(&script, move |result| {
                     let _ = proxy.send_event(BrowserEvent::RegistrationResult(result));
@@ -304,6 +368,31 @@ mod tests {
             info: "{\"language\":\"en\"}".into(),
             action_info: None,
             visible: false,
+        }
+    }
+
+    #[test]
+    fn helper_config_and_navigation_are_bounded() {
+        let config = read_registration_config(
+            br#"{"uuid":"credential","info":"{}","action_info":null}"#.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(config.uuid, "credential");
+        assert!(read_registration_config(&vec![b' '; MAX_REGISTRATION_CONFIG + 1][..]).is_err());
+        let origin = "deckforge-plugin://example.localhost";
+        for uri in [
+            "about:blank#settings",
+            "https://example.com/",
+            "deckforge-plugin://example.localhost/settings.html",
+        ] {
+            assert!(navigation_allowed(uri, origin), "{uri}");
+        }
+        for uri in [
+            "file:///tmp/example",
+            "javascript:alert(1)",
+            "deckforge-plugin://other.localhost/settings.html",
+        ] {
+            assert!(!navigation_allowed(uri, origin), "{uri}");
         }
     }
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { pick, command, request } from "./bridge";
 import { clone, type RecordValue, type Controller } from "./model";
 import { getTextDraft, setTextDraft } from "./transient";
@@ -135,6 +135,7 @@ export function NumberField({
   max,
   step = 1,
   editorKey,
+  owner,
 }: {
   label: string;
   value: number;
@@ -143,6 +144,7 @@ export function NumberField({
   max?: number;
   step?: number | "any";
   editorKey?: string;
+  owner?: RefObject<HTMLDivElement | null>;
 }) {
   const storageKey = editorKey ? `${editorKey}:number:${label}` : undefined;
   const [text, setText] = useState(
@@ -151,9 +153,19 @@ export function NumberField({
   useEffect(() => {
     if (!storageKey || !getTextDraft(storageKey)) setText(String(value));
   }, [value, storageKey]);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const mounted = input.current;
+    return () => {
+      // Keep unfinished text on whole-editor teardown or a selection change.
+      if (storageKey && mounted && !mounted.isConnected && owner?.current?.isConnected)
+        setTextDraft(storageKey, undefined);
+    };
+  }, [storageKey, owner]);
   return (
     <Field label={label}>
       <input
+        ref={input}
         type="number"
         required
         value={text}
@@ -593,6 +605,17 @@ export function SettingsFields({
   onError: (e: unknown) => void;
 }) {
   const id = useId();
+  const owner = useRef<HTMLDivElement>(null);
+  const alive = useRef(false);
+  const [picking, setPicking] = useState(false);
+  const latest = useRef({ editorKey, settings, onChange, onError });
+  useLayoutEffect(() => {
+    latest.current = { editorKey, settings, onChange, onError };
+  });
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   if (!settings || typeof settings !== "object" || Array.isArray(settings))
     return (
       <>
@@ -633,6 +656,7 @@ export function SettingsFields({
     return (
       <NumberField
         editorKey={editorKey}
+        owner={owner}
         key={key}
         label={label}
         value={settings[key] ?? fallback}
@@ -676,13 +700,21 @@ export function SettingsFields({
   const choose = (key: string, kind: string, label: string) => (
     <button
       type="button"
-      onClick={() =>
-        pick(kind)
-          .then((path) => {
-            if (path) set(key, path);
-          })
-          .catch(onError)
-      }
+      disabled={picking}
+      onClick={async () => {
+        if (picking) return;
+        setPicking(true);
+        try {
+          const path = await pick(kind);
+          const current = latest.current;
+          if (path && alive.current && current.editorKey === editorKey)
+            current.onChange({ ...current.settings, [key]: path });
+        } catch (error) {
+          if (alive.current) latest.current.onError(error);
+        } finally {
+          if (alive.current) setPicking(false);
+        }
+      }}
     >
       {label}
     </button>
@@ -919,6 +951,14 @@ export function SettingsFields({
       </>
     );
   }
+  if (uuid === "com.deckforge.system.bluetooth-volume-sync")
+    special = (
+      <p className="hint">
+        Sends the current system volume to the default Bluetooth headset. Select
+        the headset as your default output in stereo playback mode. Keeps system
+        mute unchanged.
+      </p>
+    );
   if (uuid.endsWith(".system.mouse-wheel"))
     special = (
       <p className="hint">
@@ -1164,7 +1204,7 @@ export function SettingsFields({
   if (uuid.endsWith(".multiactions.delay"))
     special = num("delay", "Delay (milliseconds)", 1000, 0, 86_400_000);
   return (
-    <div className="settings-fields" id={id}>
+    <div className="settings-fields" id={id} ref={owner}>
       {special}
       {Object.entries(settings ?? {})
         .filter(
@@ -1183,6 +1223,7 @@ export function SettingsFields({
           ) : typeof value === "number" ? (
             <NumberField
               editorKey={editorKey}
+              owner={owner}
               key={key}
               label={key}
               value={value}

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { PluginSetup } from "./PluginSetup";
 import { scopedCommand } from "./bridge";
@@ -112,4 +112,21 @@ it("installs OBS separately and reports the verified bridge connection", async (
       "OBS 32.2.1 connected",
     ),
   );
+});
+
+it("keeps the reopened OBS panel on its newest bridge status", async () => {
+  const replies: ((value: unknown) => void)[] = [];
+  const request = vi.fn(() => new Promise((resolve) => replies.push(resolve)));
+  window.deckforge = { request: request as NonNullable<typeof window.deckforge>["request"], onSnapshot: () => () => {} };
+  render(<PluginSetup plugin={{ ...plugin, id: "com.elgato.obsstudio" }} run={vi.fn()} busy={false} />);
+  const configure = screen.getByRole("button", { name: "Configure Example" });
+  fireEvent.click(configure);
+  fireEvent.click(configure);
+  fireEvent.click(configure);
+  expect(request).toHaveBeenCalledTimes(2);
+  await act(async () => replies[1]({ installed: true, connection: { obs_version: "new" } }));
+  expect(screen.getByText(/OBS new connected/)).toBeTruthy();
+  await act(async () => replies[0]({ installed: true, connection: { obs_version: "old" } }));
+  expect(screen.getByText(/OBS new connected/)).toBeTruthy();
+  expect(screen.queryByText(/OBS old connected/)).toBeNull();
 });

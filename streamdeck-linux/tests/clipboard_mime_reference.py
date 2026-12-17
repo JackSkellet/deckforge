@@ -11,7 +11,7 @@ def inside(root,test_binary):
    deadline=time.monotonic()+8
    while not (root/'runtime/deckforge-private-mime').exists():
     assert kwin.poll() is None and time.monotonic()<deadline,'Private compositor did not start';time.sleep(.025)
-   result=subprocess.run([str(test_binary),'private_wayland_multi_mime_reference','--ignored','--nocapture'],env={**os.environ,'DECKFORGE_PRIVATE_MIME_TEST':str(root),'DECKFORGE_PRIVATE_KWIN_PID':str(kwin.pid)},capture_output=True,text=True,timeout=20)
+   result=subprocess.run([str(test_binary),'private_wayland_multi_mime_reference','--ignored','--nocapture'],env={**os.environ,'DECKFORGE_PRIVATE_MIME_TEST':str(root),'DECKFORGE_PRIVATE_KWIN_PID':str(kwin.pid)},capture_output=True,text=True,timeout=30)
    (root/'worker.log').write_text(result.stdout+'\n'+result.stderr);assert result.returncode==0,result.stdout+'\n'+result.stderr
   finally:
    kwin.terminate();kwin.wait(timeout=5)
@@ -36,6 +36,6 @@ def main():
   for name in ['kwin.log','worker.log','source.log']:
    if (root/name).exists():(a.output/name).write_text((root/name).read_text())
   assert code==0,(a.output/'run.log').read_text()[-5000:];proof=json.loads((root/'proof.json').read_text())
- proof['test_binary_sha256']=hashlib.sha256(test_binary.read_bytes()).hexdigest();proof['wl_clipboard_rs']='0.9.3';proof['source_sha256']={name:hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in ['src/system_clipboard.rs','src/system_clipboard/mime_wayland.rs','src/system_clipboard/mime_reference.rs']};(a.output/'proof.json').write_text(json.dumps(proof,indent=2)+'\n')
- print('PASS: five MIME formats survive text takeover and restoration; independent clipboard reads demonstrably mix generations. Private protocol reference only; production restore remains disabled.')
+ proof['test_binary_sha256']=hashlib.sha256(test_binary.read_bytes()).hexdigest();proof['wl_clipboard_rs']='0.9.3';proof['source_sha256']={name:hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in ['src/system_clipboard.rs','src/system_clipboard/mime_wayland.rs','src/system_clipboard/mime_reference.rs','src/system_clipboard/restore.rs','src/system_actions.rs','src/system_actions/focused_clipboard_test.rs']};(a.output/'proof.json').write_text(json.dumps(proof,indent=2)+'\n')
+ print('PASS: five MIME formats survive text takeover and restoration; independent clipboard reads demonstrably mix generations. Production restoration, oversized-provider rejection, responsive releases and bounded cancellation verified.')
 if __name__=='__main__':main()

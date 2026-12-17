@@ -47,7 +47,9 @@ including extensionless asset paths and available `@2x` variants. User artwork
 still has precedence. Dial Stacks show the active child's software icon. The
 Studio layout displays the icon without inventing an LCD for its screenless dial.
 
-`setFeedback` and `setFeedbackLayout` retain ownership of the touch display. The
+`setFeedback` and `setFeedbackLayout` retain ownership of the touch display.
+Vendor-used inline layout objects are also accepted with the existing validator
+and runtime-only storage; see [inline layouts](INLINE_LAYOUTS.md). The
 SDK's dial `setTitle` method already translates to feedback. Raw targeted encoder
 titles and hardware-targeted encoder images remain rejected because their native
 semantics have not been established; omitted/both/software encoder images target
@@ -103,3 +105,77 @@ on its declared model; foreign imports keep the active profile unchanged.
 Verification update, 14 October 2026: the Galleon profile/model gap is resolved.
 The complete Action Trigger and soundboard suites now pass on their fixtures'
 declared device models. See [Galleon support and remaining USB work](GALLEON.md).
+
+## Raw SVG strings, 16 October 2026
+
+The [layout pixmap contract](https://docs.elgato.com/streamdeck/sdk/references/layouts/#pixmap)
+and SDK image methods accept SVG strings as well as local paths and image data
+URLs. SDK 2.0.4 passes these strings through unchanged. Deckforge previously sent
+raw SVG to its file resolver, producing `No such file or directory` and retaining
+the old key image or blanking a feedback pixmap.
+
+The shared image loader now parses XML-looking strings as SVG. Leading whitespace
+and a BOM are normalized; XML declarations and comments before the SVG root work.
+This applies to key `setImage`, dial application icons, named-layout pixmap values,
+feedback scalar/object updates and Neo layouts. Existing file/data-URL handling
+continues to use the same decoder. Inline input retains the 8 MiB limit and the
+SVG decoder's existing canvas limits and disabled external-file resolver.
+
+Malformed key/dial icon updates preserve their previous image. A malformed
+feedback pixmap retains the existing blank-item policy, with a diagnostic that
+identifies inline SVG or a data URL without copying the full image into logs.
+File labels are bounded. Runtime display targets, user overrides and export
+ownership are unchanged. This fixes static SVG compatibility; it does not establish
+animated feedback-pixmap behavior or exact Windows rendering.
+
+`tests/raw_svg_interop.py` reproduces the old failure and checks unchanged SDK
+2.0.4 key/dial calls, layout defaults, scalar/object feedback, long XML comments,
+malformed input, file paths, restart and actual native WebKit pixels. It uses
+private HOME/XDG/network/Xvfb, absent D-Bus and USB simulation. Unit tests add
+oversize input, invalid XML, external-file isolation and Neo feedback. Existing
+image-format and appearance/display-target tests pass. Evidence and the native
+capture are under `target/raw-svg/`.
+
+
+## Long feedback text, 16 October 2026
+
+The documented [layout text modes](https://docs.elgato.com/streamdeck/sdk/references/layouts/#text)
+include clip, ellipsis and fade. Generic feedback text previously fitted ellipsis
+by repeatedly measuring the entire shrinking line. It also rasterized glyphs
+that were wholly outside the item. Large legal feedback strings could occupy the
+host renderer for seconds even though only a few characters were visible.
+
+Generic layout text now reuses the single-pass title ellipsis fitter, measures
+and draws kerning consistently, and rasterizes only glyphs intersecting the item.
+The existing 100-line/4096-character-per-line bounds, alignment, fade, background
+and neighboring-item clipping remain in place. This does not add complex text
+shaping or claim exact Windows font metrics.
+
+`tests/layout_text_interop.py` uses unchanged SDK2.0.4 DialAction.setFeedback and a
+same-socket getSettings barrier. In isolated before/after runs, a 16-line,
+65,552-character ellipsis update took2.6072s before and0.0214s after; the one-line
+case took0.2234s and0.0409s. These are local end-to-end observations, including
+IPC/persistence and polling, not a guaranteed latency for every plugin/machine.
+Native WebKit checks show three distinct overflow modes with the adjacent item
+unchanged. Renderer tests compare long and short visible prefixes and check
+clipping; display tests preserve the existing composition paths. Evidence:
+`target/layout-text/{before,after}/proof.json` and `after/native-result.json`.
+
+
+## Feedback pixmap cache, 16 October 2026
+
+Feedback pixmaps now cache the exact display-size resample rather than their full
+source raster. The source file/data remains untouched. The cache invalidates on
+source or rectangle-size changes, and SDK feedback updates use a separate cache
+namespace so arbitrary item keys cannot replace internal encoder assets.
+
+A reproduced six-item case retained 25,165,824 bytes for 12,000 displayed pixels;
+the same case now retains at most 48,000 bytes. The renderer test compares complete
+RGBA output against the original full-size rendering. An unchanged-SDK process
+check also produces the identical initial RGB pixel hash before and after,
+preserves neighboring items when one image changes, and preserves source bytes.
+Observed host RSS growth in that run fell from 78,216 KiB to 6,964 KiB; allocator and
+process overhead make those observations environment-specific, not cache limits.
+Native WebKit and restart retain the SDK image update. Tests use private state,
+network and Xvfb without USB. Evidence: `target/feedback-cache/comparison.json`,
+`before/proof.json`, `after/proof.json` and the focused display/encoder logs.

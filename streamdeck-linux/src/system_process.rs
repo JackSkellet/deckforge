@@ -33,10 +33,16 @@ fn matches_arguments(process: &Path, args: &[String]) -> bool {
     if args.is_empty() {
         return true;
     }
-    fs::read(process.join("cmdline")).is_ok_and(|bytes| {
-        let actual: Vec<_> = bytes.split(|&b| b == 0).skip(1).take(args.len()).collect();
-        actual.len() == args.len() && actual.iter().zip(args).all(|(a, b)| *a == b.as_bytes())
-    })
+    fs::read(process.join("cmdline")).is_ok_and(|bytes| cmdline_matches(&bytes, args))
+}
+
+pub(crate) fn cmdline_matches(bytes: &[u8], args: &[String]) -> bool {
+    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return args.is_empty();
+    }
+    let mut actual = bytes.split(|&b| b == 0).skip(1);
+    args.iter().all(|arg| actual.next() == Some(arg.as_bytes()))
 }
 pub struct PinnedProcess {
     pub pid: u32,
@@ -162,6 +168,20 @@ mod tests {
         process::Command,
         time::{Duration, Instant},
     };
+    #[test]
+    fn only_real_empty_arguments_match_a_close_target() {
+        let root = tempfile::tempdir().unwrap();
+        let args = [String::new()];
+        for (bytes, expected) in [
+            (b"".as_slice(), false),
+            (b"/usr/bin/app\0", false),
+            (b"/usr/bin/app\0\0", true),
+        ] {
+            fs::write(root.path().join("cmdline"), bytes).unwrap();
+            assert_eq!(matches_arguments(root.path(), &args), expected);
+        }
+    }
+
     #[test]
     fn activation_can_pin_self_but_signals_cannot_target_self() {
         let processes = pinned_for_activation(&std::env::current_exe().unwrap(), &[]).unwrap();

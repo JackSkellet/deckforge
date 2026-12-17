@@ -66,7 +66,7 @@ impl Movie {
         ];
         let delay = self.decoder.read_frame(&mut bytes)?;
         self.index += 1;
-        self.due = Some(now.saturating_add(Duration::from_millis(u64::from(delay))));
+        self.due = Some(now.saturating_add(Duration::from_millis(u64::from(delay).max(25))));
         Ok(if self.decoder.has_alpha() {
             DynamicImage::ImageRgba8(
                 image::RgbaImage::from_raw(w, h, bytes).context("WebP RGBA size")?,
@@ -213,8 +213,8 @@ pub(crate) mod tests {
         std::fs::write(root.join("comparison.json"),serde_json::to_vec_pretty(&serde_json::json!({"qt":metadata,"frames":3,"max_channel_delta":delta,"hardware_access":false})).unwrap()).unwrap();
     }
     #[test]
-    fn zero_delay_yields_one_frame_per_poll_and_decode_failure_stops() {
-        let mut zero = fixture(1);
+    fn zero_delay_enforces_a_frame_floor_and_decode_failure_stops() {
+        let mut zero = fixture(0);
         let mut cursor = 12;
         let mut frames = Vec::new();
         while cursor < zero.len() {
@@ -227,11 +227,18 @@ pub(crate) mod tests {
             cursor += 8 + size + (size % 2);
         }
         let (mut movie, _) = Movie::new(Arc::from(zero), Duration::ZERO).unwrap();
-        assert_eq!(movie.next_due(), Some(Duration::ZERO));
-        assert!(movie.advance(Duration::ZERO).unwrap().is_some());
-        assert!(movie.advance(Duration::ZERO).unwrap().is_some());
-        assert!(movie.advance(Duration::ZERO).unwrap().is_none());
-        assert!(movie.next_due().is_none());
+        for millis in [25, 50, 75, 100] {
+            let due = Duration::from_millis(millis);
+            assert_eq!(movie.next_due(), Some(due));
+            assert!(
+                movie
+                    .advance(due - Duration::from_millis(1))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(movie.advance(due).unwrap().is_some());
+            assert!(movie.advance(due).unwrap().is_none());
+        }
         let mut corrupt = fixture(1);
         corrupt[frames[1] + 8 + 16 + 8] = 0;
         let (mut movie, _) = Movie::new(Arc::from(corrupt), Duration::ZERO).unwrap();

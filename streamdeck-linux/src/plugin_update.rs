@@ -21,6 +21,7 @@ use tempfile::TempDir;
 const JOURNAL: &str = "transaction.json";
 const MAX_JOURNAL: u64 = 16 * 1024;
 const MAX_RECORDS: usize = 4096;
+const RETAIN_STALE_UPDATES: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
@@ -165,6 +166,9 @@ impl Prepared {
         // recovery is proven by identity; power-loss guarantees are separate.
         let _ = plugins.sync_all();
         let _ = transaction.sync_all();
+        if let Err(error) = prune_superseded(&backup.state, &plugins) {
+            eprintln!("Could not prune superseded plugin updates: {error:#}");
+        }
         Ok(backup)
     }
 }
@@ -273,6 +277,61 @@ impl Backup {
         Ok((managed.plugins, transaction))
     }
 }
+/// Only prune a completed predecessor when it can no longer be rolled back.
+/// Keeping the current predecessor for each plugin avoids losing rollback on
+/// a rarely updated plugin when another plugin is updated frequently.
+fn prune_superseded(state: &Path, plugins: &File) -> Result<()> {
+    let state = open_directory(state, false)?;
+    let updates = child(&state, "plugin-updates", true, true)?;
+    let parent = PathBuf::from(format!("/proc/self/fd/{}", updates.as_raw_fd()));
+    let state_id = Identity::of(&state.metadata()?);
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(&parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.starts_with("update-")) else {
+            continue;
+        };
+        let candidate = (|| -> Result<Option<_>> {
+            let transaction = child(&updates, name, true, true)?;
+            let metadata = transaction.metadata()?;
+            let journal = read_journal(&transaction)?;
+            let identity = Identity::of(&metadata);
+            if journal.state != state_id || journal.transaction != identity {
+                return Ok(None);
+            }
+            let archived = child(&transaction, &journal.candidate, true, false)?;
+            if Identity::of(&archived.metadata()?) != journal.old {
+                return Ok(None);
+            }
+            match child(plugins, &journal.target, true, false) {
+                Ok(installed) if Identity::of(&installed.metadata()?) == journal.new => {
+                    return Ok(None);
+                }
+                Ok(_) => {}
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+            Ok(Some((metadata.modified()?, name.to_owned(), identity)))
+        })();
+        if let Ok(Some(record)) = candidate {
+            stale.push(record);
+        }
+    }
+    stale.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, name, identity) in stale.into_iter().skip(RETAIN_STALE_UPDATES) {
+        let current = child(&updates, &name, true, true)?;
+        if Identity::of(&current.metadata()?) == identity {
+            fs::remove_dir_all(parent.join(name))?;
+        }
+    }
+    updates.sync_all()?;
+    Ok(())
+}
+
 pub fn find_backup(target: &Path, state: &Path) -> Result<Option<Backup>> {
     let managed = managed(state, target)?;
     let updates_path = managed.state.join("plugin-updates");
@@ -418,11 +477,9 @@ fn child(parent: &File, name: &str, directory: bool, private: bool) -> Result<Fi
                 | if directory { libc::O_DIRECTORY } else { 0 },
         )
     };
-    ensure!(
-        fd >= 0,
-        "Cannot open managed update path: {}",
-        std::io::Error::last_os_error()
-    );
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("Cannot open managed update path");
+    }
     let file = unsafe { File::from_raw_fd(fd) };
     owned(&file.metadata()?, directory, private)?;
     Ok(file)
@@ -548,6 +605,39 @@ mod tests {
     fn contents(path: &Path) -> String {
         fs::read_to_string(path.join("plugin.js")).unwrap()
     }
+    #[test]
+    fn retention_bounds_superseded_updates_and_keeps_current_rollback() {
+        let fixture = Fixture::new();
+        let mut latest = None;
+        for index in 0..RETAIN_STALE_UPDATES + 4 {
+            latest = Some(
+                fixture
+                    .prepare(&format!("version-{index}"))
+                    .commit()
+                    .unwrap(),
+            );
+        }
+        let latest = latest.unwrap();
+        assert_eq!(
+            fs::read_dir(fixture.state.join("plugin-updates"))
+                .unwrap()
+                .count(),
+            RETAIN_STALE_UPDATES + 1
+        );
+        assert_eq!(
+            find_backup(&fixture.target, &fixture.state)
+                .unwrap()
+                .unwrap()
+                .path(),
+            latest.path()
+        );
+        latest.restore().unwrap();
+        assert_eq!(
+            contents(&fixture.target),
+            format!("version-{}", RETAIN_STALE_UPDATES + 2)
+        );
+    }
+
     #[test]
     fn stages_without_touching_target_and_drop_removes_only_incoming() {
         let f = Fixture::new();

@@ -50,6 +50,12 @@ impl Shared {
     pub fn is_typing(&self) -> bool {
         self.inner.lock().unwrap().typing.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn simulate_typing(&self, active: bool) {
+        let mut state = self.inner.lock().unwrap();
+        state.typing = active.then_some(state.generation);
+    }
+
     fn finished(&self, generation: u64) {
         let mut s = self.inner.lock().unwrap();
         if s.typing == Some(generation) {

@@ -3,7 +3,10 @@
 use super::*;
 use anyhow::ensure;
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+};
 
 impl Host {
     pub(super) fn export_profile(&mut self, path: &Path) -> Result<()> {
@@ -58,6 +61,15 @@ pub(super) fn build_profile_files(
     profile: &library::Profile,
     active_page: &str,
     plugin_roots: &HashMap<String, PathBuf>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    build_profile_files_with_resources(profile, active_page, plugin_roots, false)
+}
+
+pub(super) fn build_profile_files_with_resources(
+    profile: &library::Profile,
+    active_page: &str,
+    plugin_roots: &HashMap<String, PathBuf>,
+    skip_unreadable: bool,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     safe_export_path(&profile.id)?;
     ensure!(
@@ -121,7 +133,10 @@ pub(super) fn build_profile_files(
         profile.id
     );
     let mut files = BTreeMap::new();
-    let mut resource_ids = HashMap::new();
+    let mut resource_ids = ResourceExport {
+        skip_unreadable,
+        ..Default::default()
+    };
     if let Some(source) = &source {
         let manifest = source.manifest_path();
         let source_root = manifest.strip_suffix("manifest.json").unwrap();
@@ -316,16 +331,9 @@ pub(super) fn build_profile_files(
             .iter()
             .flat_map(|p| &p.slots)
             .flat_map(Slot::flatten)
-            .filter(|s| s.resources.as_ref().is_some_and(|p| !p.is_empty()))
         {
-            let manifest = plugin_roots
-                .get(&slot.uuid)
-                .and_then(|root| fs::read(root.join("manifest.json")).ok())
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            if let Some(id) = slot.raw["Plugin"]["UUID"]
-                .as_str()
-                .or_else(|| manifest.as_ref().and_then(|v| v["UUID"].as_str()))
-            {
+            let metadata = exported_plugin(slot, plugin_roots);
+            if let Some(id) = metadata.as_ref().and_then(|p| p["UUID"].as_str()) {
                 dependencies.insert(id.to_owned());
             }
         }
@@ -375,7 +383,7 @@ fn insert_controller_slots(
     page_root: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
     roots: &HashMap<String, PathBuf>,
-    resource_ids: &mut HashMap<String, String>,
+    resource_ids: &mut ResourceExport,
     model: Model,
 ) -> Result<()> {
     if raw.get("Controllers").is_none() {
@@ -461,12 +469,38 @@ fn managed_position(slot: &Slot) -> Result<String> {
     }
 }
 
+// Preserve imported metadata exactly. Fill absent identity only from a manifest
+// that explicitly declares this action; never infer an owner by trimming its UUID.
+fn exported_plugin(slot: &Slot, roots: &HashMap<String, PathBuf>) -> Option<Value> {
+    if let Some(original) = slot.raw.get("Plugin") {
+        return Some(original.clone());
+    }
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(roots.get(&slot.uuid)?.join("manifest.json")).ok()?)
+            .ok()?;
+    if !manifest["Actions"]
+        .as_array()?
+        .iter()
+        .any(|a| a["UUID"] == slot.uuid)
+    {
+        return None;
+    }
+    let id = manifest["UUID"].as_str().filter(|id| !id.is_empty())?;
+    let mut metadata = json!({"UUID":id});
+    for key in ["Name", "Version"] {
+        if let Some(value) = manifest.get(key) {
+            metadata[key] = value.clone();
+        }
+    }
+    Some(metadata)
+}
+
 fn export_action(
     slot: &Slot,
     page_root: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
     roots: &HashMap<String, PathBuf>,
-    resource_ids: &mut HashMap<String, String>,
+    resource_ids: &mut ResourceExport,
 ) -> Result<Value> {
     export_action_at(slot, page_root, files, roots, resource_ids, 0)
 }
@@ -476,10 +510,14 @@ fn export_action_at(
     page_root: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
     roots: &HashMap<String, PathBuf>,
-    resource_ids: &mut HashMap<String, String>,
+    resource_ids: &mut ResourceExport,
     depth: usize,
 ) -> Result<Value> {
     ensure!(depth <= 8, "Container nesting exceeds eight export levels");
+    ensure!(
+        slot.state < library::MAX_ACTION_STATES,
+        "Action state index exceeds limit"
+    );
     let mut raw = slot.raw.clone();
     // Imported action records always contain UUID. Local appearance edits can
     // make a new action's raw metadata nonempty before its first export.
@@ -493,11 +531,16 @@ fn export_action_at(
         .map(|o| profile::load_bundle(&o.source))
         .transpose()?;
     if let Some(bundle) = &origin {
-        preserve_transferred_resources(slot, bundle, &mut raw, files, resource_ids)?;
+        preserve_transferred_resources(slot, bundle, &mut raw, files, &mut resource_ids.ids)?;
     }
-    embed_audio_resource(slot, native, &mut raw, files)?;
+    embed_audio_resource(slot, native, &mut raw, files, resource_ids.skip_unreadable)?;
     embed_plugin_resources(slot, &mut raw, files, resource_ids)?;
     raw["UUID"] = json!(slot.uuid);
+    if raw.get("Plugin").is_none()
+        && let Some(metadata) = exported_plugin(slot, roots)
+    {
+        raw["Plugin"] = metadata;
+    }
     if native {
         raw["Name"] = json!(slot.name);
     }
@@ -592,6 +635,10 @@ fn export_action_at(
     }
     if let Some(last) = slot.appearances.keys().next_back() {
         ensure!(*last < 1024, "Appearance state exceeds export limit");
+        ensure!(
+            *last < library::MAX_ACTION_STATES,
+            "Action state index exceeds limit"
+        );
         states.resize_with(states.len().max(*last as usize + 1), || json!({}));
     }
     for (index, metadata) in states.iter_mut().enumerate() {
@@ -839,11 +886,17 @@ fn preserve_transferred_resources(
     Ok(())
 }
 
+#[derive(Default)]
+struct ResourceExport {
+    ids: HashMap<String, String>,
+    skip_unreadable: bool,
+}
+
 fn embed_plugin_resources(
     slot: &Slot,
     raw: &mut Value,
     files: &mut BTreeMap<String, Vec<u8>>,
-    resource_ids: &mut HashMap<String, String>,
+    resource_ids: &mut ResourceExport,
 ) -> Result<()> {
     let Some(paths) = &slot.resources else {
         return Ok(());
@@ -875,12 +928,23 @@ fn embed_plugin_resources(
     let mut references = serde_json::Map::new();
     let mut registry_changed = false;
     for (key, path) in paths {
-        if let Some(id) = resource_ids.get(path) {
+        if let Some(id) = resource_ids.ids.get(path) {
             references.insert(key.clone(), json!(id));
             continue;
         }
-        let (name, bytes) = crate::resources::read_regular(Path::new(path))
-            .with_context(|| format!("Read resource {key:?} for export"))?;
+        let (name, bytes) = match crate::resources::read_regular(Path::new(path)) {
+            Ok(resource) => resource,
+            Err(error) if resource_ids.skip_unreadable => {
+                eprintln!(
+                    "Skipping unreadable backup resource {key:?} for {}: {error:#}",
+                    slot.uuid
+                );
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Read resource {key:?} for export"));
+            }
+        };
         safe_export_path(&name)?;
         let existing = raw["Resources"][key].as_str().and_then(|id| {
             let relative = resources.get(id)?.get("file")?.as_str()?;
@@ -904,7 +968,7 @@ fn embed_plugin_resources(
             registry_changed = true;
             id
         };
-        resource_ids.insert(path.clone(), id.clone());
+        resource_ids.ids.insert(path.clone(), id.clone());
         references.insert(key.clone(), json!(id));
     }
     raw["Resources"] = Value::Object(references);
@@ -922,6 +986,7 @@ fn embed_audio_resource(
     native: bool,
     raw: &mut Value,
     files: &mut BTreeMap<String, Vec<u8>>,
+    skip_unreadable: bool,
 ) -> Result<()> {
     if slot.uuid != "com.elgato.streamdeck.soundboard.playaudio" {
         return Ok(());
@@ -943,29 +1008,18 @@ fn embed_audio_resource(
         return Ok(());
     };
     let path = Path::new(path);
-    let file = fs::File::open(path)
-        .with_context(|| format!("Read soundboard media {} for export", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file(),
-        "Soundboard media must be a regular file"
-    );
-    const LIMIT: u64 = 32 * 1024 * 1024;
-    ensure!(
-        metadata.len() <= LIMIT,
-        "Soundboard media exceeds 32 MiB export limit"
-    );
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= LIMIT,
-        "Soundboard media exceeds 32 MiB export limit"
-    );
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("Soundboard filename must be UTF-8")?;
-    safe_export_path(name)?;
+    let (name, bytes) = match crate::resources::read_regular(path) {
+        Ok(resource) => resource,
+        Err(error) if skip_unreadable => {
+            eprintln!("Skipping unreadable soundboard backup resource: {error:#}");
+            return Ok(());
+        }
+        Err(error) => bail!(
+            "Read soundboard media {} for export: {error:#}",
+            path.display()
+        ),
+    };
+    safe_export_path(&name)?;
     let id = uuid::Uuid::new_v4().to_string();
     let relative = format!("{id}/{name}");
     let mut registry: Value = match files.get("Resources/manifest.json") {
@@ -998,8 +1052,20 @@ fn original_image(root: &Path, source: &str) -> Result<Option<(Vec<u8>, String)>
         let Ok(path) = safe_file(root, &format!("{source}{suffix}")) else {
             continue;
         };
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let metadata = file.metadata()?;
         ensure!(
-            fs::metadata(&path)?.len() <= 32 * 1024 * 1024,
+            metadata.is_file() && metadata.len() <= LIMIT,
+            "Plugin image must be a regular file no larger than 32 MiB"
+        );
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= LIMIT,
             "Plugin image exceeds profile asset limit"
         );
         let extension = path
@@ -1011,7 +1077,7 @@ fn original_image(root: &Path, source: &str) -> Result<Option<(Vec<u8>, String)>
             extension.chars().all(|c| c.is_ascii_alphanumeric()),
             "Invalid image extension"
         );
-        return Ok(Some((fs::read(path)?, extension)));
+        return Ok(Some((bytes, extension)));
     }
     Ok(None)
 }
@@ -1116,11 +1182,20 @@ pub(super) fn write_archive(
                 .context("Export destination has no filename")?
                 .to_string_lossy();
             let backup = parent.join(format!("{file_name}.backup-{}", uuid::Uuid::new_v4()));
+            let mut source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            ensure!(
+                source.metadata()?.is_file(),
+                "Export destination must be a regular file"
+            );
             let mut target = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&backup)?;
-            std::io::copy(&mut fs::File::open(path)?, &mut target)?;
+            std::io::copy(&mut source, &mut target)?;
             target.sync_all()?;
             Some(backup)
         }
@@ -1268,6 +1343,54 @@ mod tests {
         let path = directory.join("original.streamDeckProfile");
         write_archive(&path, &files).unwrap();
         (path, p1, p2, animation)
+    }
+
+    #[test]
+    fn exports_plugin_identity_without_resources_and_preserves_original_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let (source, current, _, _) = source_fixture(temp.path());
+        let mut runtime = imported(&source);
+        let page = runtime.pages.iter_mut().find(|p| p.id == current).unwrap();
+        let slot = &mut page.slots[0];
+        slot.uuid = "unexpected.action.name".into();
+        slot.raw = json!({});
+        slot.settings = json!({"keep":42});
+        slot.resources = None;
+        let plugin = temp.path().join("owner");
+        fs::create_dir(&plugin).unwrap();
+        fs::write(plugin.join("manifest.json"), serde_json::to_vec(&json!({"UUID":"actual.owner","Name":"Owner","Version":"2","Actions":[{"UUID":slot.uuid}]})).unwrap()).unwrap();
+        let roots = HashMap::from([(slot.uuid.clone(), plugin.clone())]);
+        let files = build_profile_files(&runtime, &current, &roots).unwrap();
+        let output = temp.path().join("identity.streamDeckProfile");
+        write_archive(&output, &files).unwrap();
+        let loaded = profile::load_bundle(&output).unwrap();
+        let action = &loaded.page(&current).unwrap().slots[0];
+        assert_eq!(action.raw["Plugin"]["UUID"], "actual.owner");
+        assert_eq!(action.settings, json!({"keep":42}));
+        // The resource-wrapper dependency list must include ordinary actions too.
+        runtime.raw["Device"]["Model"] = json!("Fake/Storage");
+        let files = build_profile_files(&runtime, &current, &roots).unwrap();
+        assert!(
+            serde_json::from_slice::<Value>(&files["package.json"]).unwrap()["RequiredPlugins"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("actual.owner"))
+        );
+        let slot = &mut runtime
+            .pages
+            .iter_mut()
+            .find(|p| p.id == current)
+            .unwrap()
+            .slots[0];
+        slot.raw["Plugin"] = json!({"UUID":"original.owner","Future":19});
+        assert_eq!(exported_plugin(slot, &roots).unwrap(), slot.raw["Plugin"]);
+        slot.raw = json!({});
+        fs::write(
+            plugin.join("manifest.json"),
+            br#"{"UUID":"wrong.owner","Actions":[]}"#,
+        )
+        .unwrap();
+        assert!(exported_plugin(slot, &roots).is_none());
     }
 
     #[test]
@@ -1839,7 +1962,7 @@ mod tests {
             "profile.sdProfile/Profiles/page/",
             &mut files,
             &HashMap::new(),
-            &mut HashMap::new(),
+            &mut ResourceExport::default(),
         )
         .unwrap();
         assert!(action["States"][0].get("Title").is_none());
@@ -1852,7 +1975,7 @@ mod tests {
             "profile.sdProfile/Profiles/page/",
             &mut files,
             &HashMap::new(),
-            &mut HashMap::new(),
+            &mut ResourceExport::default(),
         )
         .unwrap();
         assert_eq!(action["States"][0]["Title"], "Explicit edited title");
@@ -1930,7 +2053,7 @@ mod tests {
                 "p/",
                 &mut files,
                 &HashMap::new(),
-                &mut HashMap::new()
+                &mut ResourceExport::default()
             )
             .unwrap(),
             raw
@@ -1943,7 +2066,7 @@ mod tests {
             "p/",
             &mut files,
             &HashMap::new(),
-            &mut HashMap::new(),
+            &mut ResourceExport::default(),
         )
         .unwrap();
         assert_eq!(exported["Actions"][0], json!({"Actions":[]}));
@@ -1972,7 +2095,7 @@ mod tests {
                 "p/",
                 &mut BTreeMap::new(),
                 &HashMap::new(),
-                &mut HashMap::new()
+                &mut ResourceExport::default()
             )
             .is_err()
         );

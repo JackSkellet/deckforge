@@ -16,7 +16,11 @@ impl Host {
                 .canonicalize()
                 .context("Resolve mixer session directory")?;
             let digest = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-            self.mixer = Some(Worker::new(digest[..24].into(), self.mixer_config.clone())?);
+            self.mixer = Some(Worker::new_with_meters(
+                digest[..24].into(),
+                self.mixer_config.clone(),
+                self.editor_visible,
+            )?);
         }
         Ok(())
     }

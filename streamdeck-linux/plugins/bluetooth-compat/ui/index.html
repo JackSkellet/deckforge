@@ -3,6 +3,7 @@
 <title>Bluetooth for Linux</title>
 <style>
 :root{color-scheme:dark;font:13px system-ui,sans-serif;color:#edf2f5;background:#202d35}body{margin:18px;max-width:560px}label{display:block;margin:16px 0 6px}select,input[type=text],button{box-sizing:border-box;background:#18242b;border:1px solid #52636d;color:inherit;border-radius:5px;padding:9px;font:inherit}select,input[type=text]{width:100%}button{cursor:pointer;margin-top:12px}button:hover{border-color:#4bd3b0}:focus-visible{outline:2px solid #4bd3b0;outline-offset:3px}p{line-height:1.5;color:#adbdc7}.check{display:flex;gap:8px;align-items:center}#error{color:#ffb6a3;white-space:pre-wrap}h1{font-size:17px;margin-bottom:4px}[hidden]{display:none!important}
+fieldset{margin:18px 0 0;border:1px solid #52636d;border-radius:5px;padding:12px;min-width:0}legend{padding:0 5px}.color-row{display:grid;grid-template-columns:minmax(65px,1fr) 90px 40px;gap:8px;align-items:center;margin-top:8px}.color-row label{margin:0}.color-row input[type=color]{width:40px;height:35px;padding:2px;border:1px solid #52636d;background:#18242b}#color-error{color:#ffb6a3}
 </style></head><body>
 <h1>Bluetooth for Linux</h1>
 <p id="status" role="status">Connecting to Bluetooth…</p>
@@ -11,6 +12,12 @@
 <label for="label">Custom label</label><input id="label" type="text" maxlength="40" placeholder="Use device name">
 <label class="check"><input id="show-label" type="checkbox" checked>Show device name</label>
 <label class="check"><input id="show-battery" type="checkbox" checked>Show battery percentage when available</label></div>
-<p id="help"></p><button id="refresh" type="button">Refresh devices</button>
+<p id="help"></p>
+<fieldset id="colors" disabled><legend>Appearance for all Bluetooth keys and dials</legend>
+<div class="color-row"><label for="icon-hex">Icon</label><input id="icon-hex" type="text" maxlength="7" spellcheck="false" aria-describedby="color-error"><input id="icon-color" type="color" aria-label="Icon color picker"></div>
+<div class="color-row"><label for="background-hex">Background</label><input id="background-hex" type="text" maxlength="7" spellcheck="false" aria-describedby="color-error"><input id="background-color" type="color" aria-label="Background color picker"></div>
+<div class="color-row"><label for="text-hex">Text</label><input id="text-hex" type="text" maxlength="7" spellcheck="false" aria-describedby="color-error"><input id="text-color" type="color" aria-label="Text color picker"></div>
+<p id="color-error" role="alert" hidden></p><button id="reset-colors" type="button">Reset colors</button>
+<label class="check"><input id="animate-status" type="checkbox" checked>Animate connection status</label></fieldset><button id="refresh" type="button">Refresh devices</button>
 <p>Pair new devices in your Linux Bluetooth settings. Battery levels appear only when BlueZ receives them from the device.</p>
 <script src="inspector.js"></script></body></html>

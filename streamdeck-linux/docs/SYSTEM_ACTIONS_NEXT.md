@@ -51,7 +51,7 @@ Open Application shares the window-close implementation for held keys; see
 [Open Application](OPEN_APPLICATION.md).
 
 In paste mode, Text accepts Unicode and optional Enter, sets the desktop clipboard and sends
-Ctrl+V, or a retained custom paste shortcut. Clipboard contents are replaced.
+Ctrl+V, or a retained custom paste shortcut. Clipboard contents are replaced unless optional restoration is enabled in Preferences. See [clipboard restoration](CLIPBOARD_RESTORE.md).
 Explicit `isTypingMode: true` now uses the desktop keyboard portal after explicit
 permission setup. Clipboard-free Unicode typing passes focused GTK and Konsole
 acceptance; see [TEXT_TYPING.md](TEXT_TYPING.md) for behavior and remaining boundaries. The subsequent [dial hotkey queue](HOTKEY_COALESCE.md)

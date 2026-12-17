@@ -132,7 +132,14 @@ fn focused_clipboard_on_private_wayland() -> Result<()> {
             if state["active"] == true
                 && state["focused"] == true
                 && state["text"] == text
-                && clip.is_none_or(|s| state["clipboard"] == s)
+                && clip.is_none_or(|s| {
+                    state["clipboard"] == s
+                        || (s.is_empty()
+                            && state["clipboard"].is_null()
+                            && arboard::Clipboard::new()
+                                .and_then(|mut c| c.get_text())
+                                .is_ok_and(|text| text.is_empty()))
+                })
             {
                 return Ok(());
             }
@@ -283,10 +290,67 @@ fn focused_clipboard_on_private_wayland() -> Result<()> {
             }),
         "Shutdown sent a delayed Enter"
     );
+    // Exercise the actual action worker with restoration, not only the MIME backend.
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("keys.bin"))?;
+    let mut restoring_worker = Worker::start(Some(
+        crate::system_keyboard::Keyboard::with_test_writer(file),
+    ));
+    restoring_worker.clipboard_preferences = crate::system_clipboard::restore::Preferences {
+        enabled: true,
+        delay_ms: 80,
+    };
+    client("seed", "", false)?;
+    client("clipboard", "Original clipboard 🌍", false)?;
+    for (context, text) in [
+        ("restore-first", "First restored"),
+        ("restore-second", "Second restored"),
+    ] {
+        restoring_worker.submit(
+            context,
+            plan(
+                TEXT,
+                &json!({"pastedText":text,"isSendingEnter":true,"linuxKeyMode":key_mode()}),
+            )?,
+        )?;
+    }
+    for expected in ["restore-first", "restore-second"] {
+        let report = restoring_worker
+            .reports
+            .recv_timeout(Duration::from_secs(4))?;
+        ensure!(report.context == expected, "Restore report order changed");
+        report.result?;
+    }
+    check(
+        &mut client,
+        "First restored\nSecond restored\n",
+        Some("Original clipboard 🌍"),
+    )?;
+    restoring_worker.clipboard_preferences.delay_ms = 500;
+    restoring_worker.submit(
+        "restore-external",
+        plan(
+            TEXT,
+            &json!({"pastedText":"Third","linuxKeyMode":key_mode()}),
+        )?,
+    )?;
+    restoring_worker
+        .reports
+        .recv_timeout(Duration::from_secs(4))?
+        .result?;
+    client("clipboard", "New external copy", false)?;
+    thread::sleep(Duration::from_millis(650));
+    check(
+        &mut client,
+        "First restored\nSecond restored\nThird",
+        Some("New external copy"),
+    )?;
+    drop(restoring_worker);
     fs::write(
         root.join("rust-proof.json"),
         serde_json::to_vec_pretty(
-            &json!({"paste_keyup_priority":true,"paste_clipboard_fifo":true,"empty_text_enter_clears_clipboard":true,"shutdown_suppresses_enter":true,"focused_copy":true,"focused_cut":true,"focused_paste":true,"text_unicode_multiline":true,"optional_enter":true,"copy_only_sends_no_keys":true,"keyboard_backend":if std::env::var_os("DISPLAY").is_some(){"test writer -> isolated Xvfb XTest"}else{"test writer -> isolated KWin EIS"},"uinput_opened":false}),
+            &json!({"text_restore_queue":true,"text_restore_external_copy_preserved":true,"paste_keyup_priority":true,"paste_clipboard_fifo":true,"empty_text_enter_clears_clipboard":true,"shutdown_suppresses_enter":true,"focused_copy":true,"focused_cut":true,"focused_paste":true,"text_unicode_multiline":true,"optional_enter":true,"copy_only_sends_no_keys":true,"keyboard_backend":if std::env::var_os("DISPLAY").is_some(){"test writer -> isolated Xvfb XTest"}else{"test writer -> isolated KWin EIS"},"uinput_opened":false}),
         )?,
     )?;
     Ok(())
@@ -510,5 +574,80 @@ fn layout_lookup_failure_on_private_x11() -> Result<()> {
             &json!({"mode":mode,"elapsed_ms":elapsed.as_millis(),"no_input":true,"late_result_discarded":true,"reader_recovered":true}),
         )?,
     )?;
+    Ok(())
+}
+
+// Called only by the PID-checked MIME fixture while its own clipboard source is paused.
+pub(crate) fn verify_blocked_clipboard_releases() -> Result<()> {
+    ensure!(
+        std::env::var("WAYLAND_DISPLAY").as_deref() == Ok("deckforge-private-mime")
+            && std::env::var_os("DECKFORGE_PRIVATE_MIME_TEST").is_some(),
+        "Private MIME fixture required"
+    );
+    let file = tempfile::tempfile()?;
+    let readback = file.try_clone()?;
+    let mut worker = Worker::start(Some(crate::system_keyboard::Keyboard::with_test_writer(
+        file,
+    )));
+    worker.clipboard_preferences = crate::system_clipboard::restore::Preferences {
+        enabled: true,
+        delay_ms: 25,
+    };
+    worker.submit("held", Plan::Press(vec![29].into()))?;
+    worker
+        .reports
+        .recv_timeout(Duration::from_secs(1))?
+        .result?;
+    worker.submit(
+        "blocked",
+        plan(
+            TEXT,
+            &json!({"pastedText":"Do not send", "isSendingEnter":true}),
+        )?,
+    )?;
+    thread::sleep(Duration::from_millis(60));
+    let now = Instant::now();
+    worker.submit("held", Plan::Release)?;
+    let released = worker.reports.recv_timeout(Duration::from_millis(300))?;
+    ensure!(
+        released.context == "held",
+        "Capture blocked owned key release"
+    );
+    released.result?;
+    ensure!(
+        now.elapsed() < Duration::from_millis(300),
+        "Capture delayed owned release"
+    );
+    let failed = worker.reports.recv_timeout(Duration::from_secs(4))?;
+    ensure!(
+        failed.context == "blocked" && failed.result.is_err(),
+        "Failed capture must suppress paste"
+    );
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0; readback.metadata()?.len() as usize];
+    readback.read_exact_at(&mut bytes, 0)?;
+    for event in bytes.chunks_exact(std::mem::size_of::<libc::input_event>()) {
+        let n = event.len();
+        let kind = u16::from_ne_bytes(event[n - 8..n - 6].try_into().unwrap());
+        let code = u16::from_ne_bytes(event[n - 6..n - 4].try_into().unwrap());
+        ensure!(
+            kind != 1 || code == 29,
+            "Failed capture emitted paste or Enter"
+        );
+    }
+    worker.submit(
+        "cancelled-capture",
+        plan(
+            TEXT,
+            &json!({"pastedText":"Cancelled", "isSendingEnter":true}),
+        )?,
+    )?;
+    thread::sleep(Duration::from_millis(60));
+    let now = Instant::now();
+    drop(worker);
+    ensure!(
+        now.elapsed() < Duration::from_millis(600),
+        "Shutdown waited for clipboard provider"
+    );
     Ok(())
 }

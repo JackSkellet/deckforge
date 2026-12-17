@@ -117,11 +117,21 @@ keeps the device and plugins running. Open Deckforge again from the launcher or
 tray to restore the editor, including unsaved drafts. **Quit** in the editor or
 tray stops the host and its plugin processes.
 
+`deckforge profile-backup /path/to/file.streamDeckProfilesBackup` inspects a full
+backup without changing profiles or running plugins. **Profile backups…** in the
+sidebar creates and restores the complete library with a reviewed replacement
+and recovery backup. See [profile backups](docs/PROFILE_BACKUPS.md).
+
+Profile backups also include automatic copies before installation and on the first
+startup of a changed build. The native dialog offers opt-in hourly/daily/weekly
+copies, retention limits and review of managed copies. Scheduling starts Off and
+all copies are kept until you choose a limit.
+
 The plugin manager shows each plugin's connection status, version, folder and log
 path. A plugin that cannot start stays listed with its error; the rest of the app
 keeps running. **Restart** reloads that plugin from its folder and restores its
-visible action contexts with their saved settings. It does not automatically retry
-crashing plugins. Missing or malformed plugin folders stay in the session so they
+visible action contexts with their saved settings. Unexpected exits receive up to
+three automatic retries with increasing delays. Missing or malformed plugin folders stay in the session so they
 can be repaired and retried. Windows-only executables still require a compatible
 runtime or Linux port; restarting does not make them supported.
 
@@ -172,6 +182,16 @@ npm --prefix frontend run build
 cargo build --release --locked
 python scripts/install-desktop.py
 ```
+
+The installer also adds `~/.local/bin/deckforge-uninstall`. Run it without
+arguments to preview removal. After quitting Deckforge, `deckforge-uninstall --apply`
+removes only files whose hashes still match the installer receipt. Modified files
+and custom startup entries are preserved and reported. Profiles, installed plugins,
+credentials, browser sessions and rollback copies remain in place. Managed login
+startup stays disabled with a per-user mask; other applications' file associations
+are preserved. Changed association/startup files receive exact backup copies.
+A partial removal retains the helper and receipt for a later retry. Older installs
+need one run of the current installer to create the ownership receipt.
 
 To build a distributable archive containing the native app and Discord plugin:
 

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::CString,
-    fs,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -243,17 +243,8 @@ pub(crate) fn read_archive_entries(
     path: &Path,
     extension: &str,
 ) -> Result<(String, BTreeMap<String, Entry>)> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("Open {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Package archive must be a regular file"
-    );
-    let mut zip = zip::ZipArchive::new(file)?;
-    validate_central_directory(path, zip.central_directory_start())?;
+    let file = open_archive(path, MAX_TOTAL as u64)?;
+    let mut zip = read_zip(file)?;
     ensure!(
         zip.len() <= MAX_ENTRIES,
         "Plugin exceeds 10000 archive entries"
@@ -342,6 +333,28 @@ pub(crate) fn read_archive_entries(
     Ok((folder, entries))
 }
 
+pub(crate) fn open_archive(path: &Path, max_bytes: u64) -> Result<File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "Archive must be a regular file");
+    ensure!(
+        metadata.len() <= max_bytes,
+        "Archive exceeds compressed size limit"
+    );
+    Ok(file)
+}
+
+pub(crate) fn read_zip(file: File) -> Result<zip::ZipArchive<File>> {
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let zip = zip::ZipArchive::new(file).context("Not a readable ZIP archive")?;
+    validate_central_directory(Path::new(&fd_path), zip.central_directory_start())?;
+    Ok(zip)
+}
+
 // zip 2.x stores entries in a map and silently hides repeated names. Inspect only
 // central directory metadata before using its decompression/path APIs.
 pub(crate) fn validate_central_directory(path: &Path, offset: u64) -> Result<()> {
@@ -407,6 +420,60 @@ pub(crate) fn rename_without_replacing(source: &Path, target: &Path) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn central_directory_validation_uses_open_inode_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.finish().unwrap();
+        let file = open_archive(&path, MAX_TOTAL as u64).unwrap();
+        fs::rename(&path, dir.path().join("opened.zip")).unwrap();
+        fs::write(&path, b"replacement is not a ZIP").unwrap();
+        let mut zip = read_zip(file).unwrap();
+        let mut manifest = String::new();
+        zip.by_name("manifest.json")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert_eq!(manifest, "{}");
+    }
+
+    #[test]
+    fn archive_open_rejects_fifo_and_compressed_size_before_zip_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.streamDeckPlugin");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            read_archive_entries(&fifo, ".sdPlugin")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("regular file")
+        );
+        let sparse = dir.path().join("sparse.streamDeckPlugin");
+        File::create(&sparse)
+            .unwrap()
+            .set_len(MAX_TOTAL as u64 + 1)
+            .unwrap();
+        assert!(
+            read_archive_entries(&sparse, ".sdPlugin")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("compressed size")
+        );
+    }
+
     #[test]
     fn protected_manifest_is_distinguished_from_broken_json() {
         let error = super::read_manifest(b"ELGATO\x01\x00test envelope").unwrap_err();

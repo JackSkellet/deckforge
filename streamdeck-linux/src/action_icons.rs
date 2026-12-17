@@ -1,12 +1,14 @@
 //! Small, bounded thumbnails for the native action library.
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
-use image::DynamicImage;
+use image::{DynamicImage, ImageDecoder, ImageFormat};
+use resvg::usvg::{ImageKind, Options, Tree};
 use std::{
     fs::OpenOptions,
     io::{Cursor, Read},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -78,21 +80,92 @@ fn raster(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(reader.decode()?)
 }
 
+/// Shared embedded-image policy for thumbnails, display assets and crops.
+pub(crate) fn parse_svg(bytes: &[u8], mut options: Options<'_>) -> Result<Tree> {
+    const MAX_IMAGES: usize = 16;
+    const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+
+    ensure!(
+        !bytes.starts_with(&[0x1f, 0x8b]),
+        "Compressed SVGZ is unsupported"
+    );
+    let xml = std::str::from_utf8(bytes).context("SVG must be UTF-8")?;
+    let budget = Arc::new(Mutex::new((0, MAX_DECODED_BYTES, None)));
+    let resolver_budget = budget.clone();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, _| {
+        let mut budget = resolver_budget.lock().unwrap();
+        if budget.2.is_some() {
+            return None;
+        }
+        let image = (|| -> Result<ImageKind> {
+            ensure!(
+                !mime.eq_ignore_ascii_case("image/svg+xml"),
+                "Nested SVG images are unsupported"
+            );
+            ensure!(budget.0 < MAX_IMAGES, "SVG exceeds 16 embedded images");
+            budget.0 += 1;
+
+            let mut reader =
+                image::ImageReader::new(Cursor::new(data.as_slice())).with_guessed_format()?;
+            ensure!(
+                matches!(
+                    reader.format(),
+                    Some(
+                        ImageFormat::Png
+                            | ImageFormat::Jpeg
+                            | ImageFormat::Gif
+                            | ImageFormat::WebP
+                            | ImageFormat::Bmp
+                    )
+                ),
+                "Unsupported embedded raster image"
+            );
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(MAX_DECODED_BYTES);
+            reader.limits(limits.clone());
+            let mut decoder = reader.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            let pixels = u64::from(width) * u64::from(height);
+            ensure!(
+                pixels <= 16 * 1024 * 1024,
+                "Embedded image exceeds 16 megapixels"
+            );
+            let decoded_bytes = decoder.total_bytes().max(pixels * 4);
+            ensure!(
+                decoded_bytes <= budget.1,
+                "SVG exceeds 64 MiB of decoded embedded images"
+            );
+            // Bound decoder allocations to the remaining SVG budget plus modest
+            // scratch headroom, without double-charging `decoder.total_bytes()`.
+            limits.max_alloc = Some(budget.1.saturating_add(4 * 1024 * 1024));
+            decoder.set_limits(limits)?;
+            budget.1 -= decoded_bytes;
+            let image = DynamicImage::from_decoder(decoder)?;
+            let mut png = Cursor::new(Vec::new());
+            image.write_to(&mut png, ImageFormat::Png)?;
+            Ok(ImageKind::PNG(Arc::new(png.into_inner())))
+        })();
+        match image {
+            Ok(image) => Some(image),
+            Err(error) => {
+                budget.2 = Some(error);
+                None
+            }
+        }
+    });
+    let tree = Tree::from_str(xml, &options);
+    if let Some(error) = budget.lock().unwrap().2.take() {
+        return Err(error);
+    }
+    Ok(tree?)
+}
+
 fn decode(bytes: &[u8], svg: bool) -> Result<egui::ColorImage> {
     if svg {
-        let mut options = resvg::usvg::Options::default();
-        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-        // Embedded raster images obey the same decode limits. Nested SVGs and
-        // external references are not needed for the static icon thumbnail.
-        options.image_href_resolver.resolve_data = Box::new(|_, data, _| {
-            let image = raster(&data).ok()?;
-            let mut png = Cursor::new(Vec::new());
-            image.write_to(&mut png, image::ImageFormat::Png).ok()?;
-            Some(resvg::usvg::ImageKind::PNG(std::sync::Arc::new(
-                png.into_inner(),
-            )))
-        });
-        let tree = resvg::usvg::Tree::from_data(bytes, &options)?;
+        let tree = parse_svg(bytes, Options::default())?;
         let size = tree.size();
         let scale = SIDE as f32 / size.width().max(size.height());
         let mut pixels =
@@ -120,7 +193,99 @@ fn decode(bytes: &[u8], svg: bool) -> Result<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn svg_thumbnail_bounds_embedded_images_and_rejects_svgz() {
+        assert!(
+            decode(&[0x1f, 0x8b], true)
+                .unwrap_err()
+                .to_string()
+                .contains("SVGZ")
+        );
+
+        let render = |mime: &str, bytes: &[u8], count: usize| {
+            let href = STANDARD.encode(bytes);
+            let image =
+                format!(r#"<image href="data:{mime};base64,{href}" width="4" height="4"/>"#);
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">{}</svg>"#,
+                image.repeat(count)
+            );
+            decode(svg.as_bytes(), true)
+        };
+        assert!(
+            render(
+                "image/svg+xml",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+                1
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("Nested SVG")
+        );
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            render("image/png", png.get_ref(), 16).unwrap().pixels[0],
+            egui::Color32::RED
+        );
+        assert!(
+            render("image/png", png.get_ref(), 17)
+                .unwrap_err()
+                .to_string()
+                .contains("16 embedded")
+        );
+        png = Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(image::GrayImage::new(8193, 1))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        assert!(render("image/png", png.get_ref(), 1).is_err());
+    }
+
     use std::fs;
+    #[test]
+    fn svg_embedded_images_share_one_decoded_byte_budget() {
+        let mut mid = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image::RgbaImage::new(3000, 3000))
+            .write_to(&mut mid, ImageFormat::Png)
+            .unwrap();
+        let over_half = STANDARD.encode(mid.into_inner());
+        let single_over_half = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+                <image href="data:image/png;base64,{over_half}" width="4" height="4"/>
+            </svg>"#
+        );
+        // 3000x3000 RGBA is ~34.3 MiB: must fit inside the 64 MiB budget without double-charging.
+        assert!(decode(single_over_half.as_bytes(), true).is_ok());
+
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(image::GrayImage::new(4096, 4096))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let large = STANDARD.encode(png.into_inner());
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(image::GrayImage::new(1, 1))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let small = STANDARD.encode(png.into_inner());
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+                <image href="data:image/png;base64,{large}" width="2" height="2"/>
+                <image href="data:image/png;base64,{small}" x="2" width="2" height="2"/>
+            </svg>"#
+        );
+        assert!(
+            decode(svg.as_bytes(), true)
+                .unwrap_err()
+                .to_string()
+                .contains("64 MiB")
+        );
+    }
+
     #[test]
     fn extensionless_svg_thumbnail_preserves_transparency_and_geometry() {
         let root = tempfile::tempdir().unwrap();

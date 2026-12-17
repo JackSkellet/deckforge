@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SmartProfiles, type SmartDraft } from "./SmartProfiles";
 import type { Profile } from "./model";
@@ -132,4 +132,20 @@ it("chooses explicit observed Linux identities without mutating the saved baseli
     command: "smart_preview",
     enabled: false,
   });
+});
+
+it("blocks save while a different profile has an empty binding", async () => {
+  window.deckforge = { request: vi.fn().mockResolvedValue([]), onSnapshot: () => () => {} };
+  const onSave = vi.fn();
+  const profiles = [{ id: "good", name: "Good" }, { id: "bad", name: "Bad" }] as Profile[];
+  const settings = { enabled: true, fallback: null, bindings: {
+    good: { kind: "desktop_id" as const, value: "org.example", name: "Editor" },
+    bad: { kind: "desktop_id" as const, value: "   ", name: "Incomplete" },
+  } };
+  render(<SmartProfiles draft={{ device: "A", deviceName: "Desk", profile: "good", profiles, settings, expected: settings }}
+    status={undefined} busy={false} error="" onChange={vi.fn()} onSave={onSave} onClose={vi.fn()} onError={vi.fn()} />);
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save Smart Profiles" });
+  expect(save.disabled).toBe(true);
+  fireEvent.submit(save.form!);
+  expect(onSave).not.toHaveBeenCalled();
 });

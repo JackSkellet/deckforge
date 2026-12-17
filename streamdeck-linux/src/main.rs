@@ -8,11 +8,13 @@ mod application_artwork;
 mod application_monitor;
 mod audio_output;
 mod background_movie;
+mod bluetooth_volume;
 mod brightness;
 mod bundled_plugins;
 mod deep_link;
 mod desktop;
 mod desktop_action_file;
+mod desktop_backup_file;
 mod desktop_file_drop;
 mod desktop_web;
 mod device_model;
@@ -24,8 +26,10 @@ mod feedback;
 mod file_open;
 mod focus_monitor;
 mod folder_countdown;
+mod global_fonts;
 mod hardware;
 mod host;
+mod icon_composer;
 mod icon_pack;
 mod icon_pack_watch;
 mod image_crop;
@@ -35,6 +39,7 @@ mod key_logic;
 mod keyboard_layout;
 mod layout;
 mod marketplace;
+mod marketplace_updates;
 mod mixer;
 mod multi;
 mod multi_editor;
@@ -43,8 +48,10 @@ mod package;
 mod plugin_entry;
 mod plugin_localization;
 mod plugin_update;
+mod plugin_version;
 mod preferences;
 mod profile;
+mod profile_backup;
 mod protected_manifest;
 mod reference_import;
 mod render;
@@ -79,7 +86,7 @@ mod webview_files;
 mod wheel_animation;
 mod window;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
     path::PathBuf,
@@ -122,6 +129,8 @@ enum Command {
         operation: String,
         #[arg(long)]
         variant: Option<uuid::Uuid>,
+        #[arg(long)]
+        reply_file: Option<PathBuf>,
     },
     /// Internal native HTML runtime. Launched and supervised by the host.
     #[command(hide = true)]
@@ -132,14 +141,16 @@ enum Command {
         root: Option<PathBuf>,
         #[arg(long)]
         port: u16,
-        #[arg(long)]
-        uuid: String,
+        #[arg(long, required_unless_present = "config_stdin")]
+        uuid: Option<String>,
         #[arg(long)]
         register_event: String,
-        #[arg(long)]
-        info: String,
+        #[arg(long, required_unless_present = "config_stdin")]
+        info: Option<String>,
         #[arg(long)]
         action_info: Option<String>,
+        #[arg(long, conflicts_with_all = ["uuid", "info", "action_info"])]
+        config_stdin: bool,
         #[arg(long)]
         visible: bool,
     },
@@ -180,6 +191,15 @@ enum Command {
     },
     /// Inspect an Elgato profile archive or directory without executing actions.
     Profile { path: PathBuf },
+    /// Inspect a complete profile backup without changing profiles or running actions.
+    ProfileBackup { path: PathBuf },
+    /// Back up the saved profile library without launching plugins or changing profiles.
+    BackupSaved {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, default_value = "manual", value_parser = ["manual", "before-update", "scheduled"])]
+        reason: String,
+    },
     /// Validate and unpack a plugin package without executing it.
     Install {
         path: PathBuf,
@@ -328,8 +348,9 @@ fn main() -> Result<()> {
             profile,
             operation,
             variant,
+            reply_file,
         } => {
-            marketplace::browser::run(profile, operation, variant)?;
+            marketplace::browser::run(profile, operation, variant, reply_file)?;
         }
         Command::Webview {
             path,
@@ -339,8 +360,22 @@ fn main() -> Result<()> {
             register_event,
             info,
             action_info,
+            config_stdin,
             visible,
         } => {
+            let webview::RegistrationConfig {
+                uuid,
+                info,
+                action_info,
+            } = if config_stdin {
+                webview::read_registration_config(std::io::stdin().lock())?
+            } else {
+                webview::RegistrationConfig {
+                    uuid: uuid.context("Webview registration UUID missing")?,
+                    info: info.context("Webview registration info missing")?,
+                    action_info,
+                }
+            };
             webview::run(webview::WebviewOptions {
                 path,
                 root,
@@ -410,16 +445,19 @@ fn main() -> Result<()> {
                 println!("Existing Deckforge instance activated");
                 return Ok(());
             }
-            let running = match host::start(host::HostOptions {
-                serial: options.serial,
-                model: options.model,
-                plugins: options.plugin,
-                profile: options.profile,
-                state_dir: state.clone(),
-                port: options.port,
-                simulate: options.simulate,
-                seconds: None,
-            }) {
+            let running = match host::start_with_visibility(
+                host::HostOptions {
+                    serial: options.serial,
+                    model: options.model,
+                    plugins: options.plugin,
+                    profile: options.profile,
+                    state_dir: state.clone(),
+                    port: options.port,
+                    simulate: options.simulate,
+                    seconds: None,
+                },
+                options.legacy_editor || !options.background,
+            ) {
                 Ok(running) => running,
                 Err(error) => {
                     // A simultaneous launcher can own the session lock before
@@ -536,6 +574,16 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(
                     &serde_json::json!({"name":p.name,"uuid":p.uuid,"page":p.page,"pages":p.pages,"slots":p.slots,"warnings":p.warnings})
                 )?
+            );
+        }
+        Command::ProfileBackup { path } => {
+            let backup = profile_backup::Backup::load(&path)?;
+            println!("{}", serde_json::to_string_pretty(&backup.inspect(None))?);
+        }
+        Command::BackupSaved { state, reason } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&host::create_automatic_backup(&state, &reason)?)?
             );
         }
         Command::Install {

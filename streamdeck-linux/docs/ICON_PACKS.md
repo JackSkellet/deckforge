@@ -1,5 +1,17 @@
 # Icon packs
 
+**Preview background** switches between Neutral, Light, Dark and a subdued
+Checkerboard. Neutral is the default. Use Light for black outlines and Dark for
+white or orange artwork. This changes only the viewer backdrop; the thumbnail's
+alpha and selected/exported original bytes are unchanged. The choice is shared
+between manager and picker and retained through window recreation during the
+current app session. It resets on a full app restart.
+
+Native checks use read-only copies of the installed Elgato black/white and
+Overlays.uno gaming icons. They cover all backgrounds, transparent pixels,
+500px layout, hide/show, picker reuse and original SVG export. Screenshots and
+receipts: `target/profile-backups/icon-backdrops/native/`.
+
 Open **Manage icon packs…** in the sidebar to manage the library without assigning
 an action. Open an action's **Appearance → Icon library…** to choose its artwork.
 Search matches icon names, tags and filenames. Choose an icon, then Save the
@@ -87,6 +99,18 @@ targets fail before publication. Remove shows the selected pack before archiving
 it. Archived versions list removal/replacement time and can be reviewed/restored;
 a restore over a current installation retains that displaced version too.
 
+Opening or dropping an already installed `.streamDeckIconPack` now opens this
+same replacement review. Import pack and Import folder also offer a review for
+an existing identity. New packs still install directly; the lower-level install
+operation remains no-overwrite. Cancelling never changes the installed version.
+
+Desktop-open reviews belong to the running host, so closing/reopening the editor
+retains the exact review and does not disturb action drafts. A second replacement
+review cannot displace the first. Apply/Cancel use its unique identity; stale
+decisions are rejected. While Apply is committing, Cancel is unavailable. Changed
+sources or installed revisions are still rejected by the existing replacement
+validator. Full application shutdown discards an unconfirmed review.
+
 All cooperating operations use a private nonblocking library lock. Replacement
 reuses the existing atomic Linux directory-exchange helper; removal atomically
 moves the pack. A private recovery record is written and flushed before the move
@@ -151,6 +175,28 @@ visibility files. All changes appear without Reload; the profile graph stays
 unchanged. Native management regression passes with this watcher active. Reports
 and capture: `target/pack-watch/`. No USB is used.
 
+## Animated previews
+
+Hovering or keyboard-focusing a library icon now previews GIF, animated WebP and
+APNG artwork. Only one icon per library plays at a time. Leaving the icon or
+moving focus restores its still thumbnail. Finite animations stop on their last
+frame. The operating system's reduced-motion preference keeps previews still,
+including when that preference changes while the library is open.
+
+The pack manager exposes focusable preview tiles even when no action is selected.
+The action picker still selects the original file; previewing never edits an
+action or replaces source artwork with a preview frame. Filtering or replacing
+the catalog retires previews that no longer have a visible owner. Late responses
+cannot restart an abandoned preview.
+
+Preview generation reuses the existing bounded animation decoder. Frames are
+reduced to at most 64 pixels per dimension and encoded as PNG, retaining alpha.
+Encoded frame strings are capped at 4 MiB per preview, with at most 1,024 frames.
+The browser receives only these bounded PNG frames. Pack membership,
+path checks and current revision are validated before reading the source. Files
+that exceed the preview budget retain their still thumbnail and can still be
+selected through the normal asset path.
+
 ## Verification and remaining work
 
 Generated tests cover folder/ZIP installation, exact bytes, names/tags/unlisted
@@ -179,7 +225,29 @@ restart. The file picker is covered by frontend dispatch tests, not OS dialog
 automation. Original selection/Save/Undo/restart/export regression also passes.
 Reports: `target/pack-management/`.
 
-Marketplace pack handoff, background/screensaver catalogs, the full Key Creator composition
-workflow, protected download variants and physical-device acceptance remain open.
+Marketplace icon-pack routing now uses the existing account session and this installer/review flow; see [Marketplace](MARKETPLACE.md). Live icon-product account/download acceptance, background/screensaver catalogs, remaining Key Creator composition interoperability, protected download variants and physical-device acceptance remain open.
 This is progress on IN-04, not full feature parity. Original assets installed for
 this user remain local; the executable does not embed or redistribute the packs.
+
+`tests/native_icon_pack_open_interop.py` checks the real native file-open review,
+Cancel and Apply buttons, pending review identity across editor recreation,
+retained action drafts and saved artwork, archive persistence after restart,
+cold-start file opening and original-byte profile export. It checks review text
+at 500px and 810px dialog widths. Controller tests reject stale review identities,
+a second pending replacement and sources changed after review; cancellation and
+publication preserve action history and saved profile bytes. Component tests
+cover duplicate Import pack, cancellation, Apply failures and closing a review
+without submitting its parent form. Receipts: `target/icon-pack-open/`.
+
+`tests/native_icon_animation_interop.py` checks GIF/WebP/APNG preview pixels in
+native WebKit, hover and keyboard focus, return to still thumbnails, finite
+playback and an emulated browser reduced-motion preference. It verifies previews
+do not edit actions and selecting an animated icon still exports its exact
+original GIF bytes. Decoder/API tests cover preview timing, dimensions, encoded
+size, current revisions and unchanged files. Component tests cover abandoned
+responses, live reduced-motion changes and filtering away a hovered owner.
+Receipts and a visually checked capture: `target/icon-animation-preview/`.
+
+For layered authoring, use the [icon designer](ICON_COMPOSER.md). Saved editable
+designs, static PNG export and action-draft application are independent of pack
+installation. Original Fabric composition interchange remains unverified.

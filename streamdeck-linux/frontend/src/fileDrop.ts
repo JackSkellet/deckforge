@@ -3,7 +3,7 @@ import type { Controller } from "./model";
 
 export interface DroppedFile {
   path: string;
-  kind: "action" | "profile" | "plugin" | "icon_pack";
+  kind: "action" | "profile" | "backup" | "plugin" | "icon_pack";
 }
 export interface DropControl {
   controller: Controller;
@@ -33,7 +33,7 @@ function controlAt(x: unknown, y: unknown): DropControl | null {
 function file(value: any): DroppedFile | null {
   return typeof value?.path === "string" &&
     value.path.startsWith("/") &&
-    ["action", "profile", "plugin", "icon_pack"].includes(value.kind)
+    ["action", "profile", "backup", "plugin", "icon_pack"].includes(value.kind)
     ? { path: value.path, kind: value.kind }
     : null;
 }

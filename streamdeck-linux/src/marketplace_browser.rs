@@ -2,6 +2,8 @@
 use super::{BrowserReply, private_directory};
 use anyhow::{Context, Result};
 use std::{
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -37,7 +39,12 @@ pub fn trusted_origin(uri: &str) -> bool {
         .is_ok_and(|url| url.origin().ascii_serialization() == "https://marketplace.elgato.com")
 }
 
-pub fn run(profile: PathBuf, operation: String, variant: Option<uuid::Uuid>) -> Result<()> {
+pub fn run(
+    profile: PathBuf,
+    operation: String,
+    variant: Option<uuid::Uuid>,
+    reply_file: Option<PathBuf>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         // Do not leave a browser writing cookies after its owning host dies and
@@ -129,6 +136,7 @@ pub fn run(profile: PathBuf, operation: String, variant: Option<uuid::Uuid>) -> 
                     *flow = ControlFlow::Exit;
                 }
             }
+            Event::UserEvent(reply) if reply.kind == "signed_out" && signing_in => {}
             Event::UserEvent(reply) => {
                 result = reply;
                 *flow = ControlFlow::Exit;
@@ -142,7 +150,9 @@ pub fn run(profile: PathBuf, operation: String, variant: Option<uuid::Uuid>) -> 
                     *flow = ControlFlow::Exit;
                 } else if now >= next_probe {
                     next_probe = now + Duration::from_secs(1);
-                    let _ = webview.evaluate_script(&script);
+                    if webview.url().is_ok_and(|uri| trusted_origin(&uri)) {
+                        let _ = webview.evaluate_script(&script);
+                    }
                 }
             }
             _ => {}
@@ -150,9 +160,21 @@ pub fn run(profile: PathBuf, operation: String, variant: Option<uuid::Uuid>) -> 
     });
     drop(webview);
     drop(context);
-    // This is an owned pipe to the host, never a log or the editor bridge. Only
-    // the short-lived signed download URL crosses it; cookies remain in WebKit.
-    println!("{}", serde_json::to_string(&result)?);
+    let bytes = serde_json::to_vec(&result)?;
+    if let Some(path) = reply_file {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.mode() & 0o777 == 0o600 && metadata.len() == 0,
+            "Invalid Marketplace reply file"
+        );
+        file.write_all(&bytes)?;
+    } else {
+        println!("{}", String::from_utf8(bytes)?);
+    }
     Ok(())
 }
 

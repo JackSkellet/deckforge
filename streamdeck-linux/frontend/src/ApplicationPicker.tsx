@@ -14,8 +14,9 @@ export function ApplicationIcon({ desktop, name }: { desktop: string; name: stri
   const [image, setImage] = useState<{ desktop: string; src: string } | null>(null);
   useEffect(() => {
     let live = true;
+    const controller = new AbortController();
     const load = () => {
-      void request<string | null>("application_icon", { desktop })
+      void request<string | null>("application_icon", { desktop }, controller.signal)
         .then((src) => {
           if (live && src?.startsWith("data:image/png;base64,")) setImage({ desktop, src });
         })
@@ -32,7 +33,7 @@ export function ApplicationIcon({ desktop, name }: { desktop: string; name: stri
       });
       if (element.current) observer.observe(element.current);
     }
-    return () => { live = false; observer?.disconnect(); };
+    return () => { live = false; controller.abort(); observer?.disconnect(); };
   }, [desktop]);
   return <span className="application-icon" ref={element} aria-hidden="true">
     {image?.desktop === desktop

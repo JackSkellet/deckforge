@@ -177,7 +177,9 @@ it("retains assigned action settings and drafts after removing a plugin through 
     expect(screen.queryByRole("button", { name: "Remove Counter" })).toBeNull(),
   );
   await user.click(screen.getByRole("button", { name: "Close Plugins" }));
-  expect(screen.getByText(/Reinstall the plugin in Plugins/)).toBeTruthy();
+  const recovery = screen.getByRole("region", { name: "Missing plugin" });
+  expect(within(recovery).getByText("This action is unavailable. Your assignment and settings are preserved.")).toBeTruthy();
+  expect(within(recovery).getByRole("button", { name: "Open Plugins" })).toBeTruthy();
   expect(
     (screen.getByLabelText("Increment by") as HTMLInputElement).value,
   ).toBe("4");

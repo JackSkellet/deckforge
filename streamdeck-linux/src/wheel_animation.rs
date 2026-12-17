@@ -153,9 +153,88 @@ pub fn ease(time: f64) -> f64 {
     2.4 * u - 2.4 * u * u + u * u * u
 }
 
+/// Named native touch-press animation, independent of the 100 ms key pulse.
+pub const PRESS_INTERVAL: Duration = Duration::from_millis(20);
+const PRESS_HALF: Duration = Duration::from_millis(100);
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    pub started: Duration,
+}
+impl Press {
+    pub fn new(started: Duration) -> Self {
+        Self { started }
+    }
+    pub fn end(self) -> Duration {
+        self.started.saturating_add(PRESS_HALF * 2)
+    }
+    pub fn next_frame(self, now: Duration) -> Option<Duration> {
+        if now >= self.end() {
+            return None;
+        }
+        let elapsed = now.saturating_sub(self.started).as_millis() as u64;
+        Some(
+            self.started
+                .saturating_add(Duration::from_millis(
+                    (elapsed / PRESS_INTERVAL.as_millis() as u64 + 1)
+                        * PRESS_INTERVAL.as_millis() as u64,
+                ))
+                .min(self.end()),
+        )
+    }
+    pub fn scale(self, now: Duration) -> Option<f64> {
+        if now < self.started || now >= self.end() {
+            return None;
+        }
+        let elapsed = now - self.started;
+        let returning = elapsed >= PRESS_HALF;
+        let progress = (if returning {
+            elapsed - PRESS_HALF
+        } else {
+            elapsed
+        })
+        .as_secs_f64()
+            / PRESS_HALF.as_secs_f64();
+        let eased = 1. - (1. - progress).powi(5); // Qt OutQuint, independently per half.
+        Some(if returning {
+            0.8 + 0.2 * eased
+        } else {
+            1. - 0.2 * eased
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn touch_press_uses_two_out_quint_halves_and_stops_at_200ms() {
+        let press = Press::new(Duration::from_secs(1));
+        for (ms, expected) in [
+            (0, 1.),
+            (20, 0.865536),
+            (50, 0.80625),
+            (100, 0.8),
+            (120, 0.934464),
+            (150, 0.99375),
+        ] {
+            assert!(
+                (press.scale(Duration::from_millis(1000 + ms)).unwrap() - expected).abs() < 1e-8
+            );
+        }
+        assert!(press.scale(Duration::from_millis(999)).is_none());
+        assert!(press.scale(Duration::from_millis(1200)).is_none());
+        for ms in (0..200).step_by(20) {
+            assert_eq!(
+                press.next_frame(Duration::from_millis(1000 + ms)),
+                Some(Duration::from_millis(1020 + ms))
+            );
+        }
+        assert!(press.next_frame(Duration::from_millis(1200)).is_none());
+        assert_eq!(
+            Press::new(Duration::from_millis(1050)).scale(Duration::from_millis(1050)),
+            Some(1.)
+        );
+    }
     #[test]
     fn native_durations_curve_and_last_deadline_are_preserved() {
         let two = Carousel::new(2, 0, Movement { index: 1, delta: 1 }, Duration::ZERO).unwrap();

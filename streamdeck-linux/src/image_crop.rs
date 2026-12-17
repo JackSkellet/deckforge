@@ -19,6 +19,14 @@ pub struct Source {
     pub frames: usize,
     pub hash: String,
 }
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
 fn dimensions(width: u32, height: u32) -> Result<()> {
     ensure!(
         width > 0
@@ -45,12 +53,14 @@ pub fn read(path: &Path, index: usize) -> Result<Source> {
         options.skip_frame_decoding(true);
         let mut metadata = options.read_info(Cursor::new(&data))?;
         let mut frames = 0;
-        while metadata.read_next_frame()?.is_some() {
+        while let Some(frame) = metadata.read_next_frame()? {
+            dimensions(u32::from(frame.width), u32::from(frame.height))?;
             frames += 1;
             ensure!(frames <= 1024, "Crop source exceeds 1024 frames");
         }
         ensure!(index < frames, "Frame outside image");
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&data))?;
+        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&data))?;
+        decoder.set_limits(decode_limits())?;
         let (w, h) = decoder.dimensions();
         dimensions(w, h)?;
         ensure!(
@@ -113,11 +123,7 @@ pub fn read(path: &Path, index: usize) -> Result<Source> {
                 .with_guessed_format()?
                 .into_dimensions()?;
             dimensions(w, h)?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
+            reader.limits(decode_limits());
             reader.decode()?
         };
         dimensions(image.width(), image.height())?;
@@ -162,6 +168,18 @@ pub fn render(source: &DynamicImage, rect: Rect) -> Result<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_gif_screen_does_not_allow_an_oversized_frame_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("oversized.gif");
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+        gif.extend_from_slice(b"\x2c\x00\x00\x00\x00\xff\xff\xff\xff\x00\x02\x02\x44\x01\x00\x3b");
+        std::fs::write(&path, gif).unwrap();
+        let error = read(&path, 0).err().expect("oversized GIF frame must fail");
+        assert_eq!(error.to_string(), "Crop source exceeds image limits");
+    }
+
     use image::GenericImageView;
     #[test]
     fn crop_uses_position_scale_and_transparent_outside_pixels() {

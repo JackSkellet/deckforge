@@ -18,17 +18,22 @@ set(PROJECT_DESCRIPTION "Stream Deck integration, built for Linux by Deckforge."
 foreach(name config.hpp version.hpp module.cpp)
   configure_file("${UPSTREAM}/templates/${name}.in" "generated/${name}" @ONLY)
 endforeach()
-file(GLOB handlers "${UPSTREAM}/source/handlers/*.cpp")
-# Upstream probes Windows/macOS library names for optional chapter/T-bar APIs.
+set(handlers
+  "${UPSTREAM}/source/handlers/handler-obs-scene.cpp"
+  "${UPSTREAM}/source/handlers/handler-obs-source.cpp"
+  "${UPSTREAM}/source/handlers/handler-system.cpp"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/handler-obs-frontend.cpp")
+# Probe runtime SONAMEs for the optional chapter/T-bar APIs.
 file(READ "${UPSTREAM}/source/handlers/handler-obs-frontend.cpp" frontend)
-string(FIND "${frontend}" "os_dlopen(\"obs-frontend-api\")" probe)
-if(probe EQUAL -1)
-  message(FATAL_ERROR "Upstream frontend library probe changed; review the Linux adjustment")
-endif()
-string(REPLACE "os_dlopen(\"obs-frontend-api\")" "os_dlopen(\"libobs-frontend-api.so\")" frontend "${frontend}")
+foreach(library obs-frontend-api obs-frontend-api.dylib)
+  string(FIND "${frontend}" "os_dlopen(\"${library}\")" probe)
+  if(probe EQUAL -1)
+    message(FATAL_ERROR "Upstream frontend library probe changed; review the Linux adjustment")
+  endif()
+endforeach()
+string(REPLACE "os_dlopen(\"obs-frontend-api\")" "os_dlopen(\"libobs-frontend-api.so.0\")" frontend "${frontend}")
+string(REPLACE "os_dlopen(\"obs-frontend-api.dylib\")" "os_dlopen(\"libobs-frontend-api.so\")" frontend "${frontend}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/handler-obs-frontend.cpp" "${frontend}")
-list(REMOVE_ITEM handlers "${UPSTREAM}/source/handlers/handler-obs-frontend.cpp")
-list(APPEND handlers "${CMAKE_CURRENT_BINARY_DIR}/generated/handler-obs-frontend.cpp")
 add_library(StreamDeckPlugin MODULE
   "${UPSTREAM}/source/module.cpp" "${UPSTREAM}/source/json-rpc.cpp"
   "${UPSTREAM}/source/server.cpp" "${UPSTREAM}/source/details-popup.cpp"

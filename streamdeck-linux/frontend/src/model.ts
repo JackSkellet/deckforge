@@ -1,3 +1,4 @@
+import { mergeSettingsEdit } from "./settings";
 import { newId } from "./ids";
 import type { DeviceGeometry, DeviceCapabilities } from "./device";
 // Vendor action records deliberately remain open: unfamiliar fields must survive editing.
@@ -34,12 +35,14 @@ export interface TitleParameters extends RecordValue {
   titleColor?: string;
 }
 export interface AppearanceInfo {
+  style_custom?: boolean;
   title_parameters: TitleParameters;
   title_custom: boolean;
   image_custom: boolean;
   title?: string;
 }
 export interface AppearanceEdit {
+  reset_style?: boolean;
   title?: string;
   reset_title?: boolean;
   title_parameters?: TitleParameters;
@@ -73,7 +76,10 @@ export interface Slot {
   multi_children: Slot[][];
   trigger_description?: RecordValue;
 }
-export interface TypingStatus { phase: "disabled" | "requesting" | "ready" | "typing" | "stopping" | "error"; message: string }
+export interface TypingStatus {
+  phase: "disabled" | "requesting" | "ready" | "typing" | "stopping" | "error";
+  message: string;
+}
 export interface CommandRun {
   id: string;
   state: "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
@@ -147,23 +153,64 @@ export interface PluginLanguageState {
   options: { value: string; label: string }[];
 }
 export interface ActionFileRoot {
-  index: number; name: string; uuid: string; controller: string; page: string; page_name?: string; column: number; row: number;
+  index: number;
+  name: string;
+  uuid: string;
+  controller: string;
+  page: string;
+  page_name?: string;
+  column: number;
+  row: number;
 }
 export interface PendingActionFile {
-  id: string; device: string;
-  destination: { controller: Controller; index: number; expected_target: string | null; expected_profile: string; expected_page: string } | null;
+  id: string;
+  device: string;
+  destination: {
+    controller: Controller;
+    index: number;
+    expected_target: string | null;
+    expected_profile: string;
+    expected_page: string;
+  } | null;
   info: { path: string; source_hash: string; roots: ActionFileRoot[] };
 }
-export interface ActionFileChoice { id: string; root: number; query: string; }
+export interface ActionFileChoice {
+  id: string;
+  root: number;
+  query: string;
+}
+export interface IconPackReview {
+  id: string;
+  source: string;
+  expected_revision: string | null;
+  candidate_digest: string;
+  current: { name: string; version: string; icons: number } | null;
+  replacement: { name: string; version: string; icons: number };
+}
+export interface PendingIconPackReview {
+  id: string;
+  review: IconPackReview;
+  applying: boolean;
+}
 export interface Snapshot {
+  font_preferences?: import("./GlobalFontSettings").FontPreferences;
+  pending_icon_pack_review?: PendingIconPackReview | null;
+  pending_backup_review?: import("./ProfileBackups").BackupReview | null;
   pending_action_file?: PendingActionFile | null;
   icon_library?: { revision: number; error: string | null };
-  history?: { revision: number; undo: string | null; redo: string | null; note: string | null; contexts?: string[] };
+  history?: {
+    revision: number;
+    undo: string | null;
+    redo: string | null;
+    note: string | null;
+    contexts?: string[];
+  };
   smart_profiles?: SmartProfileStatus;
   file_open?: { id: string; error: boolean; message: string };
   marketplace?: MarketplaceState;
   plugin_language?: PluginLanguageState;
   multi_action_feedback?: boolean;
+  clipboard_restore?: { enabled: boolean; delay_ms: number };
   application_monitor?: { enabled: boolean; error: string | null };
   devices?: DeviceRecord[];
   page_navigation?: { previous: boolean; next: boolean };
@@ -208,7 +255,25 @@ export interface Snapshot {
   [key: string]: any;
 }
 
+export interface MarketplaceUpdates {
+  busy: boolean;
+  checked_at: number | null;
+  error: string | null;
+  plugins: {
+    id: string;
+    name: string;
+    version: string;
+    status: string;
+    latest: string | null;
+    url: string | null;
+    minimum_app_version: string | null;
+    platforms: string[];
+    error: string | null;
+  }[];
+}
 export interface MarketplaceState {
+  updates?: MarketplaceUpdates;
+  pending_kind?: "plugin" | "icon_pack";
   busy: boolean;
   authenticated: boolean | null;
   account: string | null;
@@ -228,6 +293,7 @@ export interface Draft {
   settingsEdited?: boolean;
   rawEdited?: boolean;
   titleEdited?: boolean;
+  owner?: { device: string; profile: string; page: string };
   appearanceState?: number;
   appearanceExpectedState?: number;
   appearanceEdits?: Record<string, AppearanceEdit>;
@@ -302,6 +368,7 @@ export function reconcileDraft(existing: Draft | undefined, slot: Slot): Draft {
     titleEdited: false,
     appearanceEdits: {},
     appearanceBases: {},
+    owner: existing?.owner,
     appearanceState: existing?.appearanceState,
   };
 }
@@ -332,6 +399,8 @@ export function editAppearance(
   base: AppearanceInfo,
 ): Draft {
   const edits = { ...draft.appearanceEdits?.[state], ...patch };
+  if (patch.title_parameters) delete edits.reset_style;
+  if (patch.reset_style) delete edits.title_parameters;
   if (patch.title_parameters)
     edits.title_parameters = {
       ...draft.appearanceEdits?.[state]?.title_parameters,
@@ -372,20 +441,98 @@ export function appearancePatch(
   }
   return patch;
 }
-export function finishSave(current: Draft, saved: Draft): Draft {
-  return current.revision === saved.revision
-    ? {
-        ...current,
-        dirty: false,
-        settingsEdited: false,
-        rawEdited: false,
-        titleEdited: false,
-        appearanceEdits: {},
-        appearanceBases: {},
-        appearanceExpectedState: undefined,
-        source: "",
-      }
-    : current;
+export function projectSavedSlot(slot: Slot, payload: RecordValue): Slot {
+  if (payload.command === "settings_patch")
+    return { ...slot, settings: mergeSettingsEdit(payload.base, payload.settings, slot.settings) };
+  if (payload.command === "settings") return { ...slot, settings: payload.settings };
+  if (payload.command.endsWith("_save")) return { ...slot, raw: payload.raw };
+  if (payload.command === "folder_exit") {
+    const raw = { ...slot.raw };
+    if (payload.auto_exit == null) delete raw.AutoExit;
+    else raw.AutoExit = payload.auto_exit;
+    return { ...slot, raw };
+  }
+  if (payload.command === "appearance" && payload.state === slot.state && typeof payload.title === "string")
+    return { ...slot, title: payload.title };
+  return slot;
+}
+export function finishSave(
+  current: Draft | undefined,
+  submitted: Draft,
+  fresh: Slot,
+  committed?: RecordValue,
+): Draft {
+  const clean = reconcileDraft(undefined, fresh);
+  if (!current) return clean;
+  const editedAgain = current.revision !== submitted.revision;
+  if (!committed && !editedAgain)
+    return {
+      ...clean,
+      revision: current.revision,
+      owner: current.owner,
+      appearanceState: current.appearanceState,
+    };
+
+  let baseline = [];
+  try {
+    const parsed: unknown = JSON.parse(current.source);
+    if (Array.isArray(parsed)) baseline = parsed;
+  } catch {
+    // Older drafts may have no usable baseline.
+  }
+  const settingsSaved =
+    committed?.command === "settings" || committed?.command === "settings_patch";
+  const containerSaved = committed?.command.endsWith("_save");
+  const rawSaved = committed?.command === "folder_exit" || containerSaved;
+  const settingsEdited = !!current.settingsEdited && (!settingsSaved || editedAgain);
+  const rawEdited = !!current.rawEdited && (!rawSaved || editedAgain);
+  const settingsBase = settingsSaved
+    ? mergeSettingsEdit(committed?.base, submitted.settings, baseline[0])
+    : baseline[0];
+  const settings = settingsEdited
+    ? mergeSettingsEdit(settingsBase, current.settings, clean.settings)
+    : clean.settings;
+  // Container arrays are an explicit replacement. Keep pending AutoExit edits
+  // across container saves, since their command is separate.
+  const rawBase = rawSaved ? submitted.raw : baseline[2];
+  const raw = rawEdited ? mergeSettingsEdit(rawBase, current.raw, clean.raw) : clean.raw;
+  if (containerSaved && JSON.stringify(baseline[2]?.AutoExit) !== JSON.stringify(current.raw.AutoExit)) {
+    if (Object.hasOwn(current.raw, "AutoExit")) raw.AutoExit = current.raw.AutoExit;
+    else delete raw.AutoExit;
+  }
+  const appearanceEdits = { ...current.appearanceEdits };
+  const appearanceBases = { ...current.appearanceBases };
+  if (committed?.command === "appearance") {
+    const state = committed.state;
+    const remaining = mergeSettingsEdit(submitted.appearanceEdits?.[state] ?? {}, appearanceEdits[state] ?? {}, {});
+    if (Object.keys(remaining).length) {
+      appearanceEdits[state] = remaining;
+      if (state === fresh.state && fresh.appearance) appearanceBases[state] = clone(fresh.appearance);
+    } else {
+      delete appearanceEdits[state];
+      delete appearanceBases[state];
+    }
+  }
+  const settingsChanged = settingsEdited && JSON.stringify(settings) !== JSON.stringify(fresh.settings);
+  const rawChanged = JSON.stringify(raw) !== JSON.stringify(fresh.raw);
+  const hasAppearance = Object.keys(appearanceEdits).length > 0;
+  const titleEdited = Object.values(appearanceEdits).some((edit) => edit.title !== undefined || edit.reset_title);
+  return {
+    ...clean,
+    revision: current.revision,
+    owner: current.owner,
+    appearanceState: current.appearanceState,
+    settings,
+    raw,
+    settingsEdited: settingsChanged,
+    rawEdited: rawChanged,
+    title: titleEdited ? current.title : clean.title,
+    titleEdited,
+    appearanceEdits,
+    appearanceBases,
+    appearanceExpectedState: hasAppearance ? current.appearanceExpectedState : undefined,
+    dirty: editedAgain || hasAppearance || settingsChanged || rawChanged,
+  };
 }
 export const MULTI = "com.elgato.streamdeck.multiactions.";
 export const STACK = "com.elgato.streamdeck.dial.stack";

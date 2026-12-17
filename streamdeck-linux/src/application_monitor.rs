@@ -377,6 +377,26 @@ mod tests {
         scan(root, uid(), previous, &AtomicBool::new(false)).unwrap()
     }
     #[test]
+    fn only_real_empty_arguments_match_a_monitored_process() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fixture(root.path(), 42, 10, "/usr/bin/app");
+        let snapshot = scanned(root.path(), &Snapshot::default());
+        let process = snapshot.processes.first().unwrap();
+        let args = [String::new()];
+        for (bytes, expected) in [
+            (b"".as_slice(), false),
+            (b"/usr/bin/app\0", false),
+            (b"/usr/bin/app\0\0", true),
+        ] {
+            fs::write(path.join("cmdline"), bytes).unwrap();
+            assert_eq!(
+                matches_arguments(root.path(), process, &args),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn stat_parses_hostile_comm_and_rejects_incomplete_or_wrong_identity() {
         let mut raw = record(51, 987654321, "S");
         raw[5] = 0xff;
@@ -644,8 +664,7 @@ pub fn matches_arguments(root: &Path, process: &Process, args: &[String]) -> Opt
     if bytes.len() > 65536 || !matches()? {
         return None;
     }
-    let actual: Vec<_> = bytes.split(|b| *b == 0).skip(1).take(args.len()).collect();
-    Some(actual.len() == args.len() && actual.iter().zip(args).all(|(a, b)| *a == b.as_bytes()))
+    Some(crate::system_process::cmdline_matches(&bytes, args))
 }
 
 #[cfg(test)]

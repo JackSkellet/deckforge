@@ -75,7 +75,7 @@ impl Host {
                         path.to_ascii_lowercase().ends_with(".svg"),
                     );
                 }
-                load_image(plugin.as_deref().unwrap_or_else(|| Path::new(".")), path)
+                display::load_display_image(plugin.as_deref(), path)
             });
             if let Some(slot) = self.slots.iter_mut().find_map(|s| s.find_mut(&context)) {
                 match loaded {
@@ -105,6 +105,36 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_assets_reject_cwd_paths_without_plugin_and_accept_inline() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = super::super::tests::fixture(root.path());
+        host.actions[0].controllers.push("Encoder".into());
+        host.assign("Encoder", 0, "test.action").unwrap();
+        host.plugins.clear();
+        let index = host
+            .slots
+            .iter()
+            .position(|s| s.controller == "Encoder")
+            .unwrap();
+        let source = "assets/deckforge.svg";
+        assert!(load_image(&std::env::current_dir().unwrap(), source).is_ok());
+        host.slots[index].raw["Encoder"] = json!({
+            "Icon": source,
+            "background": "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>"
+        });
+        host.sync_encoder_assets();
+        let slot = &host.slots[index];
+        assert!(
+            slot.display_warnings
+                .iter()
+                .any(|warning| warning.contains("no installed plugin"))
+        );
+        assert_eq!(image(slot, ICON).unwrap().dimensions(), (1, 1));
+        assert_eq!(image(slot, BACKGROUND).unwrap().dimensions(), (4, 4));
+    }
+
     use image::GenericImageView;
     use std::io::Write;
     fn make(path: &Path, uuid: &str, blue: bool) {
@@ -171,8 +201,14 @@ mod tests {
         host.render().unwrap();
         let hidden = preview(&host, 0);
         let mut draft = host.slots[0].clone();
-        let draft_image =
-            display::dial_image(&host.renderer, &mut draft, None, &host.actions).unwrap();
+        let draft_image = display::dial_image(
+            &host.renderer,
+            &mut draft,
+            None,
+            &host.actions,
+            &host.font_preferences,
+        )
+        .unwrap();
         assert_eq!(&draft_image.get_pixel(100, 64).0[..3], &[0, 0, 255]);
 
         assert_eq!(&hidden.get_pixel(100, 64).0[..3], &[0, 0, 255]);

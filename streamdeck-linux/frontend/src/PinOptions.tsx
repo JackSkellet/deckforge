@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Check } from "./Fields";
 import type { Slot, RecordValue } from "./model";
 export function PinOptions({
@@ -9,14 +10,25 @@ export function PinOptions({
   pages: { id: string; name: string; folder?: boolean }[];
   run: (request: RecordValue) => unknown;
 }) {
+  const [pending, setPending] = useState(false);
+  async function update(payload: RecordValue) {
+    if (pending) return;
+    setPending(true);
+    try {
+      await run(payload);
+    } finally {
+      setPending(false);
+    }
+  }
   const excluded = slot.pin_excluded_pages ?? [];
   return (
     <div className="pin-options">
       <Check
         label="Pin on every page"
         checked={slot.pinned}
+        disabled={pending}
         onChange={(pinned) =>
-          run({ command: "slot_pin", context: slot.context, pinned })
+          update({ command: "slot_pin", context: slot.context, pinned })
         }
       />
       {slot.pinned && (
@@ -33,8 +45,9 @@ export function PinOptions({
               key={page.id}
               label={`${page.folder ? "Folder" : `Page ${index + 1}`}: ${page.name}`}
               checked={excluded.includes(page.id)}
+              disabled={pending}
               onChange={(checked) =>
-                run({
+                update({
                   command: "slot_pin_exclusions",
                   context: slot.context,
                   expected: excluded,

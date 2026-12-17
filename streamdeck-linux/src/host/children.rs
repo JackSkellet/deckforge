@@ -196,11 +196,15 @@ impl Slot {
                     .iter()
                     .flatten()
                     .find(|s| s.child_id == id && s.uuid == uuid);
+                let state = raw["State"].as_u64().unwrap_or(0);
+                anyhow::ensure!(
+                    state < library::MAX_ACTION_STATES,
+                    "Action state index exceeds limit"
+                );
                 let mut child = if let Some(existing) = previous.filter(|s| s.raw == raw) {
                     existing.clone()
                 } else {
                     let action = actions.iter().find(|a| a.uuid == uuid);
-                    let state = raw["State"].as_u64().unwrap_or(0);
                     let states = raw
                         .get("States")
                         .cloned()
@@ -291,7 +295,7 @@ impl Host {
             .flat_map(|p| &mut p.pages)
             .flat_map(|p| &mut p.slots)
         {
-            appearance::migrate(parent, &self.actions);
+            appearance::migrate(parent, &self.actions, &self.font_preferences);
             if let Err(error) = parent.hydrate_children(&self.actions) {
                 errors.push(format!(
                     "Container {} retained but invalid: {error}",
@@ -306,7 +310,7 @@ impl Host {
             .flat_map(|p| &mut p.pages)
             .flat_map(|p| &mut p.slots)
         {
-            appearance::migrate(parent, &self.actions);
+            appearance::migrate(parent, &self.actions, &self.font_preferences);
         }
         for error in errors {
             if !self.logs.contains(&error) {
@@ -314,6 +318,30 @@ impl Host {
             }
         }
     }
+    pub(super) fn commit_container_change(
+        &mut self,
+        parent: &Slot,
+        committed: impl FnOnce(&mut Self),
+    ) -> Result<()> {
+        self.sync_all_devices();
+        let mut next = self.library.clone();
+        anyhow::ensure!(
+            next.update(parent),
+            "Container is no longer in this profile"
+        );
+        // A nested container's typed children and ancestor raw records must be
+        // staged together, otherwise hydration can restore its old definition.
+        for root in next
+            .profiles
+            .iter_mut()
+            .flat_map(|p| &mut p.pages)
+            .flat_map(|p| &mut p.slots)
+        {
+            root.sync_children_raw();
+        }
+        self.commit_library_change_with(next, None, true, committed)
+    }
+
     pub(super) fn visible_slot(&self, context: &str) -> Option<&Slot> {
         self.slots
             .iter()
@@ -384,6 +412,21 @@ mod tests {
         serde_json::from_value(json!({"context":"root-context","controller":"Encoder","index":2,"uuid":crate::action_trigger::UUID,
             "name":"Trigger","settings":{},"title":"","state":0,"feedback":{},"layout":"$Y2","states":[{}],"raw":raw})).unwrap()
     }
+    #[test]
+    fn oversized_nested_state_is_rejected_without_replacing_children() {
+        let mut slot = fixture();
+        slot.hydrate_children(&[]).unwrap();
+        let before = serde_json::to_value(&slot.children).unwrap();
+        slot.raw["Actions"][1]["Actions"][0]["Actions"][0]["State"] = json!(1024);
+        let error = slot.hydrate_children(&[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Action state index exceeds limit")
+        );
+        assert_eq!(serde_json::to_value(&slot.children).unwrap(), before);
+    }
+
     #[test]
     fn trigger_hydrates_positional_keypad_children_and_recursive_multi_flags() {
         let mut slot = fixture();

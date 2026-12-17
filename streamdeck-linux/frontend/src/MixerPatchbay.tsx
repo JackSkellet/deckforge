@@ -25,7 +25,9 @@ interface Link {
 }
 const key = (port: Port) => `${port.kind}:${port.id}`;
 const selectorKey = (s: AppSelector) => JSON.stringify([s.field, s.value]);
+const routingNode = (port: Port) => port.kind === "recording" ? `mix:${port.id}` : key(port);
 const compatible = (from: Port, to: Port) =>
+  routingNode(from) !== routingNode(to) &&
   ["channel", "mix", "output"].includes(to.kind) &&
   !!from.signal === !!to.signal;
 const legacyConnection = (from: Port, to: Port) =>
@@ -43,7 +45,7 @@ export function connectPorts(
   snapshot: MixerSnapshot,
   remove = false,
 ): MixerConfig {
-  if (!compatible(from, to)) return config;
+  if (!remove && !compatible(from, to)) return config;
   if (!remove && from.signal && to.signal) {
     const whole =
       (config.connections ?? []).some(
@@ -192,16 +194,17 @@ export function routingProblems(
     problems.push(
       "A listening device is selected, but no mix is connected to it.",
     );
-  const node = (port: Port) =>
-    port.kind === "recording" ? `mix:${port.id}` : key(port);
   const outgoing = new Map<string, Set<string>>();
+  const routing = new Map<string, Set<string>>();
   const connected = new Set<string>();
   const edge = (from: Port, to: Port, enabled = true) => {
-    connected.add(node(from));
+    const fromKey = routingNode(from), toKey = routingNode(to);
+    connected.add(fromKey);
+    if (!routing.has(fromKey)) routing.set(fromKey, new Set());
+    routing.get(fromKey)!.add(toKey);
     if (enabled) {
-      const fromKey = node(from);
       if (!outgoing.has(fromKey)) outgoing.set(fromKey, new Set());
-      outgoing.get(fromKey)!.add(node(to));
+      outgoing.get(fromKey)!.add(toKey);
     }
   };
   for (const route of config.routes)
@@ -231,6 +234,20 @@ export function routingProblems(
       graphPort(connection.to),
       !connection.muted && connection.volume > 0,
     );
+  const incoming = new Map<string, number>();
+  for (const [from, targets] of routing) {
+    if (!incoming.has(from)) incoming.set(from, 0);
+    for (const to of targets) incoming.set(to, (incoming.get(to) ?? 0) + 1);
+  }
+  const roots = [...incoming].filter(([, count]) => count === 0).map(([node]) => node);
+  for (let i = 0; i < roots.length; i++) {
+    for (const to of routing.get(roots[i]) ?? []) {
+      const count = incoming.get(to)! - 1;
+      incoming.set(to, count);
+      if (!count) roots.push(to);
+    }
+  }
+  if (roots.length < incoming.size) problems.push("Routing contains an audio feedback cycle.");
   const audible = (start: string) => {
     const pending = [start],
       seen = new Set<string>();
@@ -612,9 +629,9 @@ export function MixerPatchbay({
     return next;
   };
   const setGain = (link: Link, patch: { volume?: number; muted?: boolean }) => {
+    if (!link.gain) return;
     const gain = {
-      volume: link.gain?.volume ?? 100,
-      muted: link.gain?.muted ?? false,
+      ...link.gain,
       ...patch,
     };
     if (
@@ -1119,6 +1136,7 @@ export function MixerPatchbay({
                 Level{" "}
                 <input
                   aria-label="Connection level"
+                  disabled={!selectedLink.gain}
                   type="range"
                   min="0"
                   max="100"
@@ -1136,6 +1154,7 @@ export function MixerPatchbay({
                 <input
                   type="checkbox"
                   checked={selectedLink.gain?.muted ?? false}
+                  disabled={!selectedLink.gain}
                   onChange={(event) =>
                     setGain(selectedLink, { muted: event.target.checked })
                   }

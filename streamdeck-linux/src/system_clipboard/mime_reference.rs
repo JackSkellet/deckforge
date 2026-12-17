@@ -361,6 +361,7 @@ fn private_wayland_multi_mime_reference() -> Result<()> {
         began.elapsed() < Duration::from_millis(500),
         "Cancellation waited for receive timeout"
     );
+    crate::system_actions::verify_blocked_clipboard_releases()?;
     drop(stalled);
     let healthy = serve(&original)?;
     ensure!(
@@ -369,11 +370,12 @@ fn private_wayland_multi_mime_reference() -> Result<()> {
     );
     copy::clear(copy::ClipboardType::Regular, copy::Seat::All)?;
     joined(healthy)?;
+    production_restore_checks(&original)?;
     fs::write(
         root.join("proof.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "format_count_bounded":true,"primary_isolated":true,"wlr_capture":wlr_protocol.is_some(),"preferred_protocol":coherent.protocol(),"wlr_protocol":wlr_protocol,"stalled_source_bounded":true,"cancelled_capture_bounded":true,"capture_recovers_after_timeout":true,"empty_clipboard":true,"offer_scoped_capture_rejects_changes":true,"capture_recovers_after_change":true,"raw_mime_round_trip":true,"formats":["text/plain;charset=utf-8","text/html","text/uri-list","image/png","application/x-deckforge-fixture"],
-            "product_text_writer_exercised":true,"production_restore_enabled":false,"owner_takeover_observed":true,
+            "product_text_writer_exercised":true,"production_restore_worker_verified":true,"owner_takeover_observed":true,
             "per_call_reader_mixes_generations":true,"identical_mime_lists_do_not_detect_changes":true,"user_clipboard_used":false,"usb_access":false
         }))?,
     )?;
@@ -398,5 +400,121 @@ fn private_wayland_stalling_owner() -> Result<()> {
             source: Source::Bytes(vec![1, 2, 3].into_boxed_slice()),
         }])?
         .serve()?;
+    Ok(())
+}
+
+fn production_restore_checks(original: &Bundle) -> Result<()> {
+    let owner = serve(original)?;
+    let worker = super::restore::Worker::new();
+    worker
+        .prepare("First temporary text".into())?
+        .recv_timeout(Duration::from_secs(4))??;
+    joined(owner)?;
+    ensure!(
+        read("text/plain;charset=utf-8")? == b"First temporary text",
+        "Owned writer did not serve text"
+    );
+    worker.finish(300);
+    worker
+        .prepare("Second temporary text".into())?
+        .recv_timeout(Duration::from_secs(4))??;
+    ensure!(
+        read("text/plain;charset=utf-8")? == b"Second temporary text",
+        "Second text missing"
+    );
+    worker.finish(30);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while snapshot().ok().as_ref() != Some(original) {
+        ensure!(
+            Instant::now() < deadline,
+            "Queued pastes did not restore original formats"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    worker
+        .prepare("Temporary before external copy".into())?
+        .recv_timeout(Duration::from_secs(4))??;
+    let external: Bundle = [("text/plain;charset=utf-8".into(), b"New user copy".to_vec())]
+        .into_iter()
+        .collect();
+    let external_owner = serve(&external)?;
+    worker.finish(20);
+    thread::sleep(Duration::from_millis(150));
+    ensure!(
+        snapshot()? == external,
+        "Restoration overwrote a newer external selection"
+    );
+    copy::clear(copy::ClipboardType::Regular, copy::Seat::All)?;
+    joined(external_owner)?;
+    worker
+        .prepare("Temporary over empty".into())?
+        .recv_timeout(Duration::from_secs(4))??;
+    worker.finish(20);
+    thread::sleep(Duration::from_millis(150));
+    let mut capture = super::mime_wayland::Clipboard::connect(std::sync::Arc::new(
+        std::sync::atomic::AtomicBool::new(false),
+    ))?;
+    ensure!(
+        capture.capture()?.is_empty(),
+        "Empty selection not restored"
+    );
+    // Capture of an oversized provider must fail before replacing any clipboard data.
+    let bytes = vec![42; 17 * 1024 * 1024];
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let oversized = thread::spawn(move || -> Result<()> {
+        let mut owner = super::mime_wayland::Clipboard::connect(stopped.clone())?;
+        owner.capture()?;
+        owner.publish(
+            [("application/x-oversized".into(), bytes)]
+                .into_iter()
+                .collect(),
+            true,
+        )?;
+        while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+            owner.poll()?;
+        }
+        Ok(())
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified)
+        .is_ok_and(|types| types.contains("application/x-oversized"))
+    {
+        ensure!(Instant::now() < deadline, "Oversized fixture unavailable");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let error = worker
+        .prepare("Must not replace".into())?
+        .recv_timeout(Duration::from_secs(4))?
+        .unwrap_err();
+    ensure!(
+        format!("{error:#}").contains("16 MiB"),
+        "Wrong oversized error: {error:#}"
+    );
+    ensure!(
+        paste::get_mime_types(ClipboardType::Regular, Seat::Unspecified)?
+            .contains("application/x-oversized"),
+        "Failed capture replaced selection"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = oversized.join().unwrap();
+    let owner = serve(original)?;
+    worker
+        .prepare("Recovered after failure".into())?
+        .recv_timeout(Duration::from_secs(4))??;
+    joined(owner)?;
+    worker.finish(10);
+    thread::sleep(Duration::from_millis(150));
+    ensure!(snapshot()? == *original, "Restore worker failed to recover");
+    ensure!(
+        worker.errors().next().is_none(),
+        "Unexpected restoration error"
+    );
+    let began = Instant::now();
+    drop(worker);
+    ensure!(
+        began.elapsed() < Duration::from_secs(1),
+        "Clipboard shutdown was unbounded"
+    );
     Ok(())
 }

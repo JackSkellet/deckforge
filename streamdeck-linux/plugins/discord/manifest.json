@@ -3,7 +3,7 @@
   "Name": "Discord for Deckforge",
   "Author": "Deckforge",
   "Description": "Independent native Rust Discord controls. Original profile action identities; requires user-owned Discord application authorization.",
-  "Version": "0.1.0",
+  "Version": "0.1.3",
   "SDKVersion": 2,
   "CodePath": "bin/deckforge-discord",
   "Category": "Discord",

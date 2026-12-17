@@ -13,13 +13,20 @@ impl Controller {
         let result = (|| -> Result<&str> {
             let path = crate::file_open::parse(path.to_str().context("File path must be UTF-8")?)?;
             match crate::file_open::kind(&path)? {
+                Kind::Backup => anyhow::bail!(
+                    "Open profile backups in the native editor to review the replacement"
+                ),
                 Kind::Plugin => {
                     self.command(json!({"command":"install_plugin","path":path}))?;
                     Ok("Plugin installed. Check Plugins for its runtime status.")
                 }
                 Kind::IconPack => {
-                    self.icon_packs(&json!({"operation":"install","path":path}))?;
-                    Ok("Icon pack installed. Open Appearance → Icon library to use it.")
+                    let result = self.icon_packs(&json!({"operation":"open","path":path}))?;
+                    if result["status"] == "review" {
+                        Ok("Review the icon pack replacement before applying it.")
+                    } else {
+                        Ok("Icon pack installed. Open Appearance → Icon library to use it.")
+                    }
                 }
                 kind => {
                     let mut host = self.shared.lock().unwrap();
@@ -83,19 +90,82 @@ mod tests {
             assert_eq!(serde_json::to_value(&host.library).unwrap(), graph);
         }
         let pack = dir.path().join("icons.streamDeckIconPack");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&pack).unwrap());
-        for (name,bytes) in [
-            ("owned.sdIconPack/manifest.json",br#"{"Name":"Owned icons","Version":"1","Author":"Fixture","Icon":"icon.svg"}"#.as_slice()),
-            ("owned.sdIconPack/icons/icon.svg",br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"##),
-        ] {zip.start_file(name,zip::write::SimpleFileOptions::default()).unwrap();zip.write_all(bytes).unwrap();}
-        zip.finish().unwrap();
+        let write_pack = |version: &str, color: &str| {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&pack).unwrap());
+            let manifest = json!({"Name":"Owned icons","Version":version,"Author":"Fixture","Icon":"icon.svg"}).to_string();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="{color}"/></svg>"#
+            );
+            for (name, bytes) in [
+                ("owned.sdIconPack/manifest.json", manifest.as_bytes()),
+                ("owned.sdIconPack/icons/icon.svg", svg.as_bytes()),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        write_pack("1", "red");
         assert!(
             controller
                 .open_desktop_file_on(&pack, "a-forgotten-device")
                 .unwrap()
                 .contains("Icon pack installed")
         );
+        write_pack("2", "blue");
+        assert!(
+            controller
+                .open_desktop_file(&pack)
+                .unwrap()
+                .contains("Review")
+        );
+        let pending = controller.snapshot()["pending_icon_pack_review"].clone();
+        assert_eq!(pending["review"]["current"]["version"], "1");
+        assert_eq!(pending["review"]["replacement"]["version"], "2");
         assert!(controller.open_desktop_file(&pack).is_err());
+        assert_eq!(controller.snapshot()["pending_icon_pack_review"], pending);
+        assert!(
+            controller
+                .icon_packs(&json!({"operation":"resolve_open","id":"stale","apply":true}))
+                .is_err()
+        );
+        assert_eq!(
+            controller.icon_packs(&json!({"operation":"list"})).unwrap()["packs"][0]["version"],
+            "1"
+        );
+        controller
+            .icon_packs(&json!({"operation":"resolve_open","id":pending["id"],"apply":false}))
+            .unwrap();
+        assert!(controller.snapshot()["pending_icon_pack_review"].is_null());
+        controller.open_desktop_file(&pack).unwrap();
+        let pending = controller.snapshot()["pending_icon_pack_review"].clone();
+        write_pack("3", "green");
+        assert!(
+            controller
+                .icon_packs(&json!({"operation":"resolve_open","id":pending["id"],"apply":true}))
+                .is_err()
+        );
+        assert_eq!(
+            controller.snapshot()["pending_icon_pack_review"]["applying"],
+            false
+        );
+        assert_eq!(
+            controller.icon_packs(&json!({"operation":"list"})).unwrap()["packs"][0]["version"],
+            "1"
+        );
+        controller
+            .icon_packs(&json!({"operation":"resolve_open","id":pending["id"],"apply":false}))
+            .unwrap();
+        controller.open_desktop_file(&pack).unwrap();
+        let pending = controller.snapshot()["pending_icon_pack_review"].clone();
+        controller
+            .icon_packs(&json!({"operation":"resolve_open","id":pending["id"],"apply":true}))
+            .unwrap();
+        assert!(controller.snapshot()["pending_icon_pack_review"].is_null());
+        let catalog = controller.icon_packs(&json!({"operation":"list"})).unwrap();
+        assert_eq!(catalog["packs"][0]["version"], "3");
+        assert_eq!(catalog["archives"][0]["version"], "1");
         let host = controller.shared.lock().unwrap();
         assert_eq!(host.history.snapshot(), history);
         assert_eq!(serde_json::to_value(&host.library).unwrap(), graph);

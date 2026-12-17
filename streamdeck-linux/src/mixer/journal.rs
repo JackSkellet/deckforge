@@ -153,6 +153,7 @@ impl Journal {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&temp)?;
             file.write_all(&bytes)?;
+            file.sync_all()?;
             drop(file);
             fs::rename(&temp, &self.path)?;
             Ok(())
@@ -228,6 +229,24 @@ impl Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_roundtrip_persists_the_latest_paused_set() {
+        let d = Directory::new();
+        let (mut journal, _) = Journal::open_at(&d.0, "fixture").unwrap();
+        let mut state = saved();
+        let name = "deckforge.fixture.mix.one".to_owned();
+        state.paused.insert(name);
+        journal.write(&state).unwrap();
+        state.paused.clear();
+        journal.write(&state).unwrap();
+        drop(journal);
+        let (_, recovered) = Journal::open_at(&d.0, "fixture").unwrap();
+        let state = recovered.unwrap();
+        assert!(state.paused.is_empty());
+        assert_eq!(state.owned[0].1.id, 42);
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
